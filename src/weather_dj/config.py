@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from dotenv import find_dotenv, load_dotenv
+
+
+class ConfigurationError(ValueError):
+    """Raised when required environment configuration is missing or invalid."""
+
+
+def _require_env(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise ConfigurationError(f"Missing required environment variable: {name}")
+    return value
+
+
+def _optional_float(name: str) -> Optional[float]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"Environment variable {name} must be a float, got {raw!r}") from exc
+
+
+def _int_env(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
+    if value < minimum:
+        raise ConfigurationError(f"Environment variable {name} must be >= {minimum}, got {value}")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig:
+    # OpenWeatherMap
+    owm_api_key: str
+    owm_city: Optional[str]
+    owm_lat: Optional[float]
+    owm_lon: Optional[float]
+    owm_units: str
+    owm_max_daily_requests: int
+    owm_cache_path: str
+
+    # Spotify
+    spotify_client_id: str
+    spotify_client_secret: str
+    spotify_redirect_uri: str
+    spotify_cache_path: str
+    spotify_source_playlist_id: Optional[str]
+
+    # Mapper & Engine
+    fallback_seed_genres: tuple[str, ...]
+    poll_interval_seconds: int
+    min_queue_threshold: int
+    tracks_to_enqueue: int
+    weather_cache_ttl_seconds: int
+    recent_history_limit: int
+    queue_mode: str
+
+    # Library Cache
+    library_db_path: str
+    library_sync_ttl_seconds: int
+
+    # Logging
+    log_level: str
+    log_format: str
+
+    @classmethod
+    def from_env(cls, env_file: Optional[Path] = None) -> "AppConfig":
+        if env_file is not None:
+            if not env_file.is_file():
+                raise ConfigurationError(f"Specified env file not found: {env_file}")
+            load_dotenv(dotenv_path=env_file, override=False)
+        else:
+            discovered = find_dotenv(filename=".env", usecwd=True)
+            if discovered:
+                load_dotenv(dotenv_path=discovered, override=False)
+            else:
+                project_env = Path(__file__).resolve().parents[2] / ".env"
+                if project_env.is_file():
+                    load_dotenv(dotenv_path=project_env, override=False)
+
+        owm_city = os.getenv("OWM_CITY", "").strip() or None
+        owm_lat = _optional_float("OWM_LAT")
+        owm_lon = _optional_float("OWM_LON")
+
+        if owm_city is None and (owm_lat is None or owm_lon is None):
+            raise ConfigurationError(
+                "Weather location requires either OWM_CITY or both OWM_LAT and OWM_LON."
+            )
+
+        raw_genres = os.getenv("FALLBACK_SEED_GENRES", "indie,ambient,pop,deep-house")
+        genres = tuple(g.strip().lower() for g in raw_genres.split(",") if g.strip())
+        if not genres:
+            genres = ("indie", "ambient", "pop", "deep-house")
+
+        log_format = os.getenv("LOG_FORMAT", "text").strip().lower()
+        if log_format not in {"text", "json"}:
+            raise ConfigurationError("LOG_FORMAT must be 'text' or 'json'.")
+
+        queue_mode = os.getenv("QUEUE_MODE", "managed").strip().lower()
+        if queue_mode not in {"managed", "total"}:
+            raise ConfigurationError("QUEUE_MODE must be 'managed' or 'total'.")
+
+        source_playlist = os.getenv("SPOTIFY_SOURCE_PLAYLIST_ID", "").strip() or None
+        
+        return cls(
+            owm_api_key=_require_env("OWM_API_KEY"),
+            owm_city=owm_city,
+            owm_lat=owm_lat,
+            owm_lon=owm_lon,
+            owm_units=os.getenv("OWM_UNITS", "metric").strip() or "metric",
+            owm_max_daily_requests=_int_env("OWM_MAX_DAILY_REQUESTS", 1000, minimum=1),
+            owm_cache_path=os.getenv("OWM_CACHE_PATH", ".weather_cache.json").strip(),
+            spotify_client_id=_require_env("SPOTIFY_CLIENT_ID"),
+            spotify_client_secret=_require_env("SPOTIFY_CLIENT_SECRET"),
+            spotify_redirect_uri=_require_env("SPOTIFY_REDIRECT_URI"),
+            spotify_cache_path=os.getenv("SPOTIFY_CACHE_PATH", ".spotify_token_cache").strip(),
+            #spotify_source_playlist_id=os.getenv("SPOTIFY_SOURCE_PLAYLIST_ID"),
+            spotify_source_playlist_id=source_playlist,
+            fallback_seed_genres=genres[:5],
+            queue_mode=queue_mode,
+            #fallback_seed_genres=genres[:5],
+            poll_interval_seconds=_int_env("POLL_INTERVAL_SECONDS", 15, minimum=3),
+            min_queue_threshold=_int_env("MIN_QUEUE_THRESHOLD", 2, minimum=1),
+            tracks_to_enqueue=_int_env("TRACKS_TO_ENQUEUE", 3, minimum=1),
+            weather_cache_ttl_seconds=_int_env("WEATHER_CACHE_TTL_SECONDS", 300, minimum=10),
+            recent_history_limit=_int_env("RECENT_HISTORY_LIMIT", 50, minimum=5),
+            library_db_path=os.getenv("LIBRARY_DB_PATH", ".library_cache.sqlite3").strip() or ".library_cache.sqlite3",
+            library_sync_ttl_seconds=_int_env("LIBRARY_SYNC_TTL_SECONDS", 21600, minimum=60),
+            log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
+            log_format=log_format,
+        )
