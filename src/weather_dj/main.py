@@ -69,6 +69,8 @@ def main(argv: list[str] | None = None) -> int:
         cache_path=config.spotify_cache_path,
         library_db=library_db,
         library_sync_ttl_seconds=config.library_sync_ttl_seconds,
+        feedback_weight=config.feedback_weight,
+        skip_cooldown_hours=config.skip_cooldown_hours,
     )
     engine = WeatherDJEngine(
         config=config,

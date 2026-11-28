@@ -42,6 +42,19 @@ def _int_env(name: str, default: int, minimum: int = 1) -> int:
     return value
 
 
+def _float_env(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"Environment variable {name} must be a float, got {raw!r}") from exc
+    if value < minimum:
+        raise ConfigurationError(f"Environment variable {name} must be >= {minimum}, got {value}")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class AppConfig:
     # OpenWeatherMap
@@ -69,9 +82,12 @@ class AppConfig:
     recent_history_limit: int
     queue_mode: str
 
-    # Library Cache
+    # Library Cache & Feedback Learning
     library_db_path: str
     library_sync_ttl_seconds: int
+    skip_threshold_seconds: int
+    feedback_weight: float
+    skip_cooldown_hours: int
 
     # Logging
     log_level: str
@@ -140,6 +156,9 @@ class AppConfig:
             recent_history_limit=_int_env("RECENT_HISTORY_LIMIT", 50, minimum=5),
             library_db_path=os.getenv("LIBRARY_DB_PATH", ".library_cache.sqlite3").strip() or ".library_cache.sqlite3",
             library_sync_ttl_seconds=_int_env("LIBRARY_SYNC_TTL_SECONDS", 21600, minimum=60),
+            skip_threshold_seconds=_int_env("SKIP_THRESHOLD_SECONDS", 20, minimum=5),
+            feedback_weight=_float_env("FEEDBACK_WEIGHT", 0.45, minimum=0.0),
+            skip_cooldown_hours=_int_env("SKIP_COOLDOWN_HOURS", 24, minimum=0),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
             log_format=log_format,
         )

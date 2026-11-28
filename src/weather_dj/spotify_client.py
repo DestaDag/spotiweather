@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 import re
 import time
@@ -12,6 +13,12 @@ import spotipy
 from spotipy.exceptions import SpotifyException
 from spotipy.oauth2 import SpotifyOAuth
 
+from weather_dj.harmonic import (
+    CamelotKey,
+    camelot_distance,
+    compatible_camelot_keys,
+    to_camelot,
+)
 from weather_dj.mapper import AudioTargets
 
 if TYPE_CHECKING:
@@ -34,6 +41,53 @@ _PLAYLIST_URL_RE = re.compile(r"(?:playlist[/:])([A-Za-z0-9]+)")
 
 class SpotifyClientError(RuntimeError):
     """Raised when a Spotify API call fails after exhausting retries."""
+
+
+def compute_feedback_adjustment(
+    feedback_rows: list[dict[str, Any]],
+    current_weather_vector: Optional[dict[str, float]],
+    now_epoch: float,
+    feedback_weight: float,
+    skip_cooldown_hours: int,
+) -> float:
+    """
+    Compute a weather-conditioned distance adjustment from historical keep/skip
+    feedback. Positive values penalize tracks skipped in similar weather;
+    negative values boost tracks kept in similar weather.
+    """
+    if not feedback_rows or not current_weather_vector or feedback_weight <= 0.0:
+        return 0.0
+
+    half_life_sec = 30.0 * 86400.0
+    cooldown_sec = skip_cooldown_hours * 3600.0
+    weighted_skips = 0.0
+    weighted_keeps = 0.0
+    in_cooldown = False
+
+    for row in feedback_rows:
+        hist_vec = row.get("weather_vector") or {}
+        shared_keys = [k for k in current_weather_vector if k in hist_vec]
+        if not shared_keys:
+            continue
+        sq_dist = sum((current_weather_vector[k] - hist_vec[k]) ** 2 for k in shared_keys)
+        similarity = math.exp(-sq_dist / 0.35)
+        age_sec = max(0.0, now_epoch - float(row.get("created_at", now_epoch)))
+        recency = 0.5 ** (age_sec / half_life_sec)
+        w = similarity * recency
+
+        outcome = row.get("outcome")
+        if outcome == "skip":
+            weighted_skips += w
+            if cooldown_sec > 0 and age_sec <= cooldown_sec and similarity >= 0.6:
+                in_cooldown = True
+        elif outcome == "keep":
+            weighted_keeps += w
+
+    ratio = (weighted_skips - weighted_keeps) / (weighted_keeps + weighted_skips + 2.0)
+    adjustment = ratio * feedback_weight
+    if in_cooldown:
+        adjustment += max(0.75, feedback_weight * 1.5)
+    return adjustment
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,18 +138,23 @@ class SpotifyPlaybackClient:
         playlist_cache_ttl_seconds: int = 1800,
         library_db: Optional[LibraryCacheDB] = None,
         library_sync_ttl_seconds: int = 21600,
+        feedback_weight: float = 0.45,
+        skip_cooldown_hours: int = 24,
     ) -> None:
         self._max_retries = max_retries
         self._base_backoff = base_backoff_seconds
         self._playlist_cache_ttl = playlist_cache_ttl_seconds
         self._library_db = library_db
         self._library_sync_ttl = library_sync_ttl_seconds
+        self._feedback_weight = feedback_weight
+        self._skip_cooldown_hours = skip_cooldown_hours
 
         self._playlist_tracks_cache: dict[str, tuple[float, list[TrackItem]]] = {}
-        self._audio_features_cache: dict[str, dict[str, float]] = {}
+        self._audio_features_cache: dict[str, dict[str, Any]] = {}
         self._audio_features_restricted = False
         self._artist_genres_cache: dict[str, tuple[str, ...]] = {}
         self._artists_restricted: bool = False
+        self._selected_camelot_cache: dict[str, Optional[CamelotKey]] = {}
 
         auth_manager = SpotifyOAuth(
             client_id=client_id,
@@ -251,6 +310,9 @@ class SpotifyPlaybackClient:
         targets: AudioTargets,
         limit: int = 3,
         exclude_track_ids: Optional[set[str]] = None,
+        anchor_track_id: Optional[str] = None,
+        strict_harmonic: bool = True,
+        current_weather_vector: Optional[dict[str, float]] = None,
     ) -> list[TrackItem]:
         exclude = exclude_track_ids or set()
         key = source_playlist.strip()
@@ -261,6 +323,9 @@ class SpotifyPlaybackClient:
                 targets=targets,
                 limit=limit,
                 exclude=exclude,
+                anchor_track_id=anchor_track_id,
+                strict_harmonic=strict_harmonic,
+                current_weather_vector=current_weather_vector,
             )
 
         tracks = self._load_source_tracks(key)
@@ -278,31 +343,54 @@ class SpotifyPlaybackClient:
             self._populate_audio_features(eligible)
 
         if not self._audio_features_restricted:
-            scored = sorted(
-                eligible,
-                key=lambda t: self._audio_feature_distance(t.track_id, targets),
+            pairs = [(t, self._audio_features_cache.get(t.track_id)) for t in eligible]
+            return self._select_harmonic_batch(
+                eligible_pairs=pairs,
+                targets=targets,
+                limit=limit,
+                anchor_track_id=anchor_track_id,
+                strict_harmonic=strict_harmonic,
+                scoring_mode="features",
+                current_weather_vector=current_weather_vector,
             )
-        else:
-            if not self._artists_restricted:
-                self._populate_artist_genres(eligible)
 
-            if not self._artists_restricted:
-                scored = sorted(
-                    eligible,
-                    key=lambda t: self._genre_match_score(t, targets.seed_genres),
-                    reverse=True,
-                )
-            else:
-                scored = sorted(
-                    eligible,
-                    key=lambda t: self._metadata_mood_distance(t, targets),
-                )
+        if not self._artists_restricted:
+            self._populate_artist_genres(eligible)
 
-        # Pick randomly from the top weather-matching pool to keep playback fresh
-        pool_size = min(len(scored), max(limit * 4, 12))
-        top_pool = list(scored[:pool_size])
-        random.shuffle(top_pool)
-        return top_pool[:limit]
+        if not self._artists_restricted:
+            pairs = [
+                (
+                    t,
+                    {
+                        "artist_genres": tuple(
+                            g
+                            for aid in t.artist_ids
+                            for g in self._artist_genres_cache.get(aid, ())
+                        )
+                    },
+                )
+                for t in eligible
+            ]
+            return self._select_harmonic_batch(
+                eligible_pairs=pairs,
+                targets=targets,
+                limit=limit,
+                anchor_track_id=anchor_track_id,
+                strict_harmonic=strict_harmonic,
+                scoring_mode="genres",
+                current_weather_vector=current_weather_vector,
+            )
+
+        pairs = [(t, None) for t in eligible]
+        return self._select_harmonic_batch(
+            eligible_pairs=pairs,
+            targets=targets,
+            limit=limit,
+            anchor_track_id=anchor_track_id,
+            strict_harmonic=strict_harmonic,
+            scoring_mode="metadata",
+            current_weather_vector=current_weather_vector,
+        )
 
     def _get_recommendations_from_library_db(
         self,
@@ -310,6 +398,9 @@ class SpotifyPlaybackClient:
         targets: AudioTargets,
         limit: int,
         exclude: set[str],
+        anchor_track_id: Optional[str] = None,
+        strict_harmonic: bool = True,
+        current_weather_vector: Optional[dict[str, float]] = None,
     ) -> list[TrackItem]:
         assert self._library_db is not None
         if not self._library_db.is_source_fresh(source_key, self._library_sync_ttl):
@@ -344,28 +435,163 @@ class SpotifyPlaybackClient:
             for _, params in eligible
         )
 
-        if has_features:
-            scored_pairs = sorted(
-                eligible,
-                key=lambda item: self._cached_audio_feature_distance(item[1], targets),
-            )
-        elif has_genres:
-            scored_pairs = sorted(
-                eligible,
-                key=lambda item: self._cached_genre_match_score(item[1], targets.seed_genres),
-                reverse=True,
-            )
-        else:
-            scored_pairs = sorted(
-                eligible,
-                key=lambda item: self._metadata_mood_distance(item[0], targets),
+        scoring_mode = "features" if has_features else ("genres" if has_genres else "metadata")
+        return self._select_harmonic_batch(
+            eligible_pairs=eligible,
+            targets=targets,
+            limit=limit,
+            anchor_track_id=anchor_track_id,
+            strict_harmonic=strict_harmonic,
+            scoring_mode=scoring_mode,
+            current_weather_vector=current_weather_vector,
+        )
+
+    def _resolve_camelot_for_track(self, track_id: Optional[str]) -> Optional[CamelotKey]:
+        if not track_id:
+            return None
+        cached_feat = self._audio_features_cache.get(track_id)
+        if cached_feat is not None:
+            return to_camelot(cached_feat.get("key"), cached_feat.get("mode"))
+        if self._library_db is not None:
+            db_params = self._library_db.get_audio_params_for_track(track_id)
+            if db_params is not None:
+                return to_camelot(db_params.get("key"), db_params.get("mode"))
+        if not self._audio_features_restricted:
+            try:
+                dummy = TrackItem(
+                    uri=f"spotify:track:{track_id}",
+                    track_id=track_id,
+                    name="",
+                    artists=(),
+                    duration_ms=0,
+                )
+                self._populate_audio_features([dummy])
+                fetched = self._audio_features_cache.get(track_id)
+                if fetched is not None:
+                    return to_camelot(fetched.get("key"), fetched.get("mode"))
+            except SpotifyClientError:
+                return None
+        return None
+
+    def _select_harmonic_batch(
+        self,
+        eligible_pairs: list[tuple[TrackItem, Optional[dict[str, Any]]]],
+        targets: AudioTargets,
+        limit: int,
+        anchor_track_id: Optional[str],
+        strict_harmonic: bool,
+        scoring_mode: str,
+        current_weather_vector: Optional[dict[str, float]] = None,
+    ) -> list[TrackItem]:
+        anchor_camelot = self._resolve_camelot_for_track(anchor_track_id)
+        remaining = list(eligible_pairs)
+        selected: list[TrackItem] = []
+
+        now_epoch = time.time()
+        feedback_by_track: dict[str, list[dict[str, Any]]] = {}
+        if self._library_db is not None and current_weather_vector:
+            feedback_by_track = self._library_db.get_feedback_for_tracks(
+                [t.track_id for t, _ in remaining]
             )
 
-        scored_tracks = [t for t, _ in scored_pairs]
-        pool_size = min(len(scored_tracks), max(limit * 4, 12))
-        top_pool = list(scored_tracks[:pool_size])
-        random.shuffle(top_pool)
-        return top_pool[:limit]
+        def _score_candidate(
+            track: TrackItem,
+            params: Optional[dict[str, Any]],
+            current_anchor: Optional[CamelotKey],
+        ) -> float:
+            if scoring_mode == "features":
+                base = (
+                    self._cached_audio_feature_distance(params, targets)
+                    if params is not None
+                    else 999.0
+                )
+            elif scoring_mode == "genres":
+                base = -self._cached_genre_match_score(params, targets.seed_genres)
+            else:
+                base = self._metadata_mood_distance(track, targets)
+
+            mode_adj = 0.0
+            if targets.preferred_mode is not None and params is not None:
+                cand_mode = params.get("mode")
+                if cand_mode in (0, 1):
+                    if cand_mode == targets.preferred_mode:
+                        mode_adj = -0.65 * targets.mode_bias_strength
+                    else:
+                        mode_adj = 0.45 * targets.mode_bias_strength
+
+            harm_penalty = 0.0
+            if current_anchor is not None and not strict_harmonic and params is not None:
+                cand_camelot = to_camelot(params.get("key"), params.get("mode"))
+                if cand_camelot is not None:
+                    harm_penalty = 0.25 * camelot_distance(current_anchor, cand_camelot)
+
+            feedback_adj = compute_feedback_adjustment(
+                feedback_by_track.get(track.track_id, []),
+                current_weather_vector,
+                now_epoch,
+                self._feedback_weight,
+                self._skip_cooldown_hours,
+            )
+
+            return base + mode_adj + harm_penalty + feedback_adj + random.uniform(0.0, 0.08)
+
+        for _ in range(min(limit, len(remaining))):
+            pool = remaining
+            if anchor_camelot is not None:
+                compat = compatible_camelot_keys(anchor_camelot)
+                strict_pool = [
+                    (t, p)
+                    for t, p in remaining
+                    if p is not None
+                    and (ck := to_camelot(p.get("key"), p.get("mode"))) is not None
+                    and ck in compat
+                ]
+                if strict_pool:
+                    pool = strict_pool
+                elif strict_harmonic:
+                    with_keys = [
+                        (t, p, ck)
+                        for t, p in remaining
+                        if p is not None
+                        and (ck := to_camelot(p.get("key"), p.get("mode"))) is not None
+                    ]
+                    if with_keys:
+                        min_dist = min(camelot_distance(anchor_camelot, ck) for _, _, ck in with_keys)
+                        logger.debug(
+                            "No strict Camelot candidates for anchor %s; widening to distance %d.",
+                            anchor_camelot.code,
+                            min_dist,
+                        )
+                        pool = [(t, p) for t, p, ck in with_keys if camelot_distance(anchor_camelot, ck) == min_dist]
+                    else:
+                        logger.debug(
+                            "No Camelot key metadata available for remaining candidates; using full pool."
+                        )
+
+            best_track, best_params = min(
+                pool,
+                key=lambda item: _score_candidate(item[0], item[1], anchor_camelot),
+            )
+            remaining.remove((best_track, best_params))
+            selected.append(best_track)
+
+            picked_camelot = (
+                to_camelot(best_params.get("key"), best_params.get("mode"))
+                if best_params is not None
+                else None
+            )
+            self._selected_camelot_cache[best_track.track_id] = picked_camelot
+            logger.debug(
+                "Harmonic selection: %s [%s] (anchor %s -> %s)",
+                best_track.display_name,
+                picked_camelot.code if picked_camelot else "unknown",
+                anchor_camelot.code if anchor_camelot else "none",
+                (picked_camelot or anchor_camelot).code if (picked_camelot or anchor_camelot) else "none",
+            )
+            if picked_camelot is not None:
+                anchor_camelot = picked_camelot
+
+        return selected
 
     def _load_source_tracks(self, source_playlist: str) -> list[TrackItem]:
         key = source_playlist.strip()
@@ -456,6 +682,9 @@ class SpotifyPlaybackClient:
                         "acousticness": float(feat.get("acousticness", 0.5)),
                         "danceability": float(feat.get("danceability", 0.5)),
                         "tempo": float(feat.get("tempo", 110.0)),
+                        "instrumentalness": float(feat.get("instrumentalness", 0.25)),
+                        "key": int(feat["key"]) if feat.get("key") is not None else None,
+                        "mode": int(feat["mode"]) if feat.get("mode") is not None else None,
                     }
 
     def _audio_feature_distance(self, track_id: str, targets: AudioTargets) -> float:
@@ -472,6 +701,7 @@ class SpotifyPlaybackClient:
             + abs(feat["acousticness"] - targets.acousticness) * 1.0
             + abs(feat["danceability"] - targets.danceability) * 0.9
             + abs(track_tempo_norm - target_tempo_norm) * 0.7
+            + abs(feat.get("instrumentalness", 0.25) - targets.instrumentalness) * 1.1
         )
 
     def _populate_artist_genres(self, tracks: list[TrackItem]) -> None:
@@ -522,6 +752,7 @@ class SpotifyPlaybackClient:
             + abs(float(params.get("acousticness", 0.5)) - targets.acousticness) * 1.0
             + abs(float(params.get("danceability", 0.5)) - targets.danceability) * 0.9
             + abs(track_tempo_norm - target_tempo_norm) * 0.7
+            + abs(float(params.get("instrumentalness") or 0.25) - targets.instrumentalness) * 1.1
         )
 
     @staticmethod
@@ -538,12 +769,18 @@ class SpotifyPlaybackClient:
     def _metadata_mood_distance(track: TrackItem, targets: AudioTargets) -> float:
         dur_norm = max(0.0, min(1.0, (track.duration_ms - 120_000) / 240_000))
         pop_norm = max(0.0, min(1.0, track.popularity / 100.0))
+        target_tempo_norm = max(0.0, min(1.0, (targets.tempo_bpm - 60.0) / 115.0))
 
+        # Higher instrumentalness & slower tempo favor longer, deeper (lower-popularity) cuts;
+        # higher energy/tempo/danceability favor brisker, more upbeat tracks.
         return (
-            abs(pop_norm - targets.valence) * 1.1
-            + abs(pop_norm - targets.danceability) * 0.9
-            + abs((1.0 - dur_norm) - targets.energy) * 1.0
-            + abs(dur_norm - targets.acousticness) * 0.8
+            abs(pop_norm - targets.valence) * 1.0
+            + abs(pop_norm - targets.danceability) * 0.8
+            + abs((1.0 - pop_norm) - targets.instrumentalness) * 0.9
+            + abs((1.0 - dur_norm) - targets.energy) * 0.9
+            + abs((1.0 - dur_norm) - target_tempo_norm) * 0.7
+            + abs(dur_norm - targets.acousticness) * 0.7
+            + abs(dur_norm - targets.instrumentalness) * 0.8
             + random.uniform(0.0, 0.35)
         )
 
@@ -581,6 +818,7 @@ class SpotifyPlaybackClient:
                 target_acousticness=targets.acousticness,
                 target_danceability=targets.danceability,
                 target_tempo=targets.tempo_bpm,
+                target_instrumentalness=targets.instrumentalness,
             )
             candidates = [
                 track
@@ -634,6 +872,10 @@ class SpotifyPlaybackClient:
         return collected
 
     def enqueue_track(self, track: TrackItem, device_id: Optional[str] = None) -> None:
+        camelot = self._selected_camelot_cache.get(track.track_id)
+        if camelot is None and track.track_id not in self._selected_camelot_cache:
+            camelot = self._resolve_camelot_for_track(track.track_id)
+        camelot_label = camelot.code if camelot else "unknown"
         try:
             self._execute_with_backoff(
                 "add_to_queue",
@@ -641,7 +883,7 @@ class SpotifyPlaybackClient:
                 uri=track.uri,
                 device_id=device_id,
             )
-            logger.info("Queued track: %s (%s)", track.display_name, track.uri)
+            logger.info("Queued track: %s [%s] (%s)", track.display_name, camelot_label, track.uri)
         except SpotifyException as exc:
             raise SpotifyClientError(f"Failed to queue track {track.uri}: {exc}") from exc
 

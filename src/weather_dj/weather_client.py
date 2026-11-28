@@ -31,6 +31,11 @@ class WeatherData:
     wind_speed_mps: float
     humidity_pct: int
     observed_at: datetime
+    latitude: float = 0.0
+    longitude: float = 0.0
+    timezone_offset_sec: int = 0
+    sunrise_utc: Optional[datetime] = None
+    sunset_utc: Optional[datetime] = None
 
 
 class WeatherClient:
@@ -119,8 +124,7 @@ class WeatherClient:
         )
         return weather
 
-    @staticmethod
-    def _parse_payload(payload: dict[str, Any]) -> WeatherData:
+    def _parse_payload(self, payload: dict[str, Any]) -> WeatherData:
         try:
             main_block = payload["main"]
             weather_list = payload["weather"]
@@ -128,6 +132,7 @@ class WeatherClient:
             clouds_block = payload.get("clouds", {})
             wind_block = payload.get("wind", {})
             sys_block = payload.get("sys", {})
+            coord_block = payload.get("coord", {})
         except (KeyError, IndexError, TypeError) as exc:
             raise WeatherServiceError(f"Unexpected OpenWeatherMap payload structure: {exc}") from exc
 
@@ -139,6 +144,25 @@ class WeatherClient:
                     precipitation += float(precip_block["1h"])
                 elif "3h" in precip_block:
                     precipitation += float(precip_block["3h"]) / 3.0
+
+        lat_val = coord_block.get("lat")
+        lon_val = coord_block.get("lon")
+        latitude = float(lat_val) if lat_val is not None else float(self._lat if self._lat is not None else 0.0)
+        longitude = float(lon_val) if lon_val is not None else float(self._lon if self._lon is not None else 0.0)
+        tz_offset = int(payload.get("timezone") or 0)
+
+        sunrise_raw = sys_block.get("sunrise")
+        sunset_raw = sys_block.get("sunset")
+        sunrise_utc = (
+            datetime.fromtimestamp(int(sunrise_raw), tz=timezone.utc)
+            if sunrise_raw is not None
+            else None
+        )
+        sunset_utc = (
+            datetime.fromtimestamp(int(sunset_raw), tz=timezone.utc)
+            if sunset_raw is not None
+            else None
+        )
 
         return WeatherData(
             location_name=str(payload.get("name") or "Unknown"),
@@ -153,6 +177,11 @@ class WeatherClient:
             wind_speed_mps=float(wind_block.get("speed", 0.0)),
             humidity_pct=int(main_block.get("humidity", 0)),
             observed_at=datetime.now(timezone.utc),
+            latitude=latitude,
+            longitude=longitude,
+            timezone_offset_sec=tz_offset,
+            sunrise_utc=sunrise_utc,
+            sunset_utc=sunset_utc,
         )
 
     def close(self) -> None:

@@ -40,6 +40,9 @@ def _make_config(db_path: str) -> AppConfig:
         queue_mode="managed",
         library_db_path=db_path,
         library_sync_ttl_seconds=21600,
+        skip_threshold_seconds=20,
+        feedback_weight=0.45,
+        skip_cooldown_hours=24,
         log_level="INFO",
         log_format="text",
     )

@@ -60,6 +60,9 @@ class LibraryCacheDB:
                     acousticness REAL,
                     danceability REAL,
                     tempo REAL,
+                    instrumentalness REAL,
+                    key INTEGER,
+                    mode INTEGER,
                     artist_genres_json TEXT,
                     has_spotify_features INTEGER NOT NULL DEFAULT 0,
                     updated_at REAL NOT NULL
@@ -75,8 +78,37 @@ class LibraryCacheDB:
                     track_id TEXT PRIMARY KEY,
                     last_queued_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS queued_weather_context (
+                    track_id TEXT PRIMARY KEY,
+                    mood_profile TEXT,
+                    weather_vector_json TEXT NOT NULL,
+                    queued_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS track_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_id TEXT NOT NULL,
+                    outcome TEXT NOT NULL CHECK(outcome IN ('skip', 'keep')),
+                    played_ms INTEGER NOT NULL,
+                    mood_profile TEXT,
+                    weather_vector_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_track_feedback_track_created
+                    ON track_feedback (track_id, created_at);
                 """
             )
+            for col_ddl in (
+                "ALTER TABLE audio_params ADD COLUMN instrumentalness REAL",
+                "ALTER TABLE audio_params ADD COLUMN key INTEGER",
+                "ALTER TABLE audio_params ADD COLUMN mode INTEGER",
+            ):
+                try:
+                    self._conn.execute(col_ddl)
+                except sqlite3.OperationalError:
+                    pass
 
     def is_source_fresh(self, source_key: str, ttl_seconds: int) -> bool:
         with self._lock:
@@ -168,6 +200,9 @@ class LibraryCacheDB:
                     a.acousticness,
                     a.danceability,
                     a.tempo,
+                    a.instrumentalness,
+                    a.key,
+                    a.mode,
                     a.artist_genres_json,
                     a.has_spotify_features
                 FROM source_tracks st
@@ -202,6 +237,9 @@ class LibraryCacheDB:
                     "acousticness": row["acousticness"],
                     "danceability": row["danceability"],
                     "tempo": row["tempo"],
+                    "instrumentalness": row["instrumentalness"],
+                    "key": row["key"],
+                    "mode": row["mode"],
                     "artist_genres": tuple(json.loads(genres_json)) if genres_json else (),
                 }
             results.append((track, params))
@@ -222,7 +260,34 @@ class LibraryCacheDB:
                 present.update(str(r["track_id"]) for r in rows)
         return [tid for tid in track_ids if tid not in present]
 
-    def upsert_audio_features(self, features_by_id: dict[str, dict[str, float]]) -> None:
+    def get_audio_params_for_track(self, track_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT valence, energy, acousticness, danceability, tempo,
+                       instrumentalness, key, mode, artist_genres_json, has_spotify_features
+                FROM audio_params
+                WHERE track_id = ?
+                """,
+                (track_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        genres_json = row["artist_genres_json"]
+        return {
+            "has_spotify_features": int(row["has_spotify_features"] or 0),
+            "valence": row["valence"],
+            "energy": row["energy"],
+            "acousticness": row["acousticness"],
+            "danceability": row["danceability"],
+            "tempo": row["tempo"],
+            "instrumentalness": row["instrumentalness"],
+            "key": row["key"],
+            "mode": row["mode"],
+            "artist_genres": tuple(json.loads(genres_json)) if genres_json else (),
+        }
+
+    def upsert_audio_features(self, features_by_id: dict[str, dict[str, Any]]) -> None:
         if not features_by_id:
             return
         now = time.time()
@@ -231,14 +296,17 @@ class LibraryCacheDB:
                 """
                 INSERT INTO audio_params (
                     track_id, valence, energy, acousticness, danceability, tempo,
-                    has_spotify_features, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                    instrumentalness, key, mode, has_spotify_features, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 ON CONFLICT(track_id) DO UPDATE SET
                     valence = excluded.valence,
                     energy = excluded.energy,
                     acousticness = excluded.acousticness,
                     danceability = excluded.danceability,
                     tempo = excluded.tempo,
+                    instrumentalness = excluded.instrumentalness,
+                    key = excluded.key,
+                    mode = excluded.mode,
                     has_spotify_features = 1,
                     updated_at = excluded.updated_at
                 """,
@@ -250,6 +318,9 @@ class LibraryCacheDB:
                         float(feat.get("acousticness", 0.5)),
                         float(feat.get("danceability", 0.5)),
                         float(feat.get("tempo", 110.0)),
+                        float(feat.get("instrumentalness", 0.25)),
+                        int(feat["key"]) if feat.get("key") is not None else None,
+                        int(feat["mode"]) if feat.get("mode") is not None else None,
                         now,
                     )
                     for tid, feat in features_by_id.items()
@@ -300,6 +371,91 @@ class LibraryCacheDB:
                 (limit,),
             ).fetchall()
         return [str(r["track_id"]) for r in rows]
+
+    def save_queued_context(
+        self, track_id: str, mood_profile: str, weather_vector: dict[str, float]
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO queued_weather_context (
+                    track_id, mood_profile, weather_vector_json, queued_at
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(track_id) DO UPDATE SET
+                    mood_profile = excluded.mood_profile,
+                    weather_vector_json = excluded.weather_vector_json,
+                    queued_at = excluded.queued_at
+                """,
+                (track_id, mood_profile, json.dumps(weather_vector), now),
+            )
+
+    def get_queued_context(self, track_id: str) -> Optional[tuple[str, dict[str, float]]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT mood_profile, weather_vector_json FROM queued_weather_context WHERE track_id = ?",
+                (track_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return (
+            str(row["mood_profile"] or ""),
+            {str(k): float(v) for k, v in json.loads(row["weather_vector_json"]).items()},
+        )
+
+    def record_feedback(
+        self,
+        track_id: str,
+        outcome: str,
+        played_ms: int,
+        mood_profile: str,
+        weather_vector: dict[str, float],
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO track_feedback (
+                    track_id, outcome, played_ms, mood_profile, weather_vector_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (track_id, outcome, int(played_ms), mood_profile, json.dumps(weather_vector), now),
+            )
+
+    def get_feedback_for_tracks(
+        self, track_ids: list[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        result: dict[str, list[dict[str, Any]]] = {}
+        if not track_ids:
+            return result
+        with self._lock:
+            for i in range(0, len(track_ids), 500):
+                batch = track_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT track_id, outcome, played_ms, mood_profile, weather_vector_json, created_at
+                    FROM track_feedback
+                    WHERE track_id IN ({placeholders})
+                    ORDER BY created_at DESC
+                    """,
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    tid = str(row["track_id"])
+                    result.setdefault(tid, []).append(
+                        {
+                            "outcome": str(row["outcome"]),
+                            "played_ms": int(row["played_ms"]),
+                            "mood_profile": str(row["mood_profile"] or ""),
+                            "weather_vector": {
+                                str(k): float(v)
+                                for k, v in json.loads(row["weather_vector_json"]).items()
+                            },
+                            "created_at": float(row["created_at"]),
+                        }
+                    )
+        return result
 
     def close(self) -> None:
         with self._lock:
