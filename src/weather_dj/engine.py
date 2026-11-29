@@ -7,9 +7,12 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Optional
 
+import numpy as np
+
 from weather_dj.config import AppConfig
 from weather_dj.library_db import LibraryCacheDB, is_gloomy_weather
 from weather_dj.mapper import WeatherAudioMapper, build_weather_vector
+from weather_dj.skip_monitor import LiveSteeringState, PlaybackSkipMonitor
 from weather_dj.vector_scorer import VectorScorer
 from weather_dj.spotify_client import (
     PlaybackState,
@@ -43,6 +46,12 @@ class WeatherDJEngine:
         self._mapper = mapper
         self._spotify_client = spotify_client
         self._library_db = library_db
+        self._live_steering = LiveSteeringState()
+        self._resonance_monitor = PlaybackSkipMonitor(
+            spotify_client, library_db, config, VectorScorer, self._live_steering
+        )
+        if hasattr(self._spotify_client, "set_live_steering_state"):
+            self._spotify_client.set_live_steering_state(self._live_steering)
         self._stop_event = threading.Event()
         self._recently_queued_ids: deque[str] = deque(maxlen=config.recent_history_limit)
         if self._library_db is not None:
@@ -56,6 +65,7 @@ class WeatherDJEngine:
         self._observed_last_progress_ms: int = 0
         self._observed_duration_ms: int = 0
         self._observed_feedback_logged: bool = False
+        self._last_weather_vector: Optional[dict[str, float]] = None
         self._previous_upcoming_head: Optional[TrackItem] = None
         self._last_poll_at: Optional[float] = None
         self._vector_cache: dict[str, tuple[int, np.ndarray]] = {}
@@ -81,6 +91,17 @@ class WeatherDJEngine:
         poll_interval_ms = self._config.poll_interval_seconds * 1000
         current_track = playback.current_track if playback is not None else None
         current_track_id = current_track.track_id if current_track is not None else None
+        previous_queue_head_id = (
+            self._previous_upcoming_head.track_id
+            if self._previous_upcoming_head is not None
+            else None
+        )
+        self._resonance_monitor.observe_playback(
+            playback,
+            set(self._recently_queued_ids),
+            previous_queue_head_id,
+            self._last_weather_vector,
+        )
 
         # Case B: Observed track changed before keep was logged
         if self._observed_track_id is not None and current_track_id != self._observed_track_id:
@@ -300,6 +321,7 @@ class WeatherDJEngine:
             vitamin_d_ramp_hours=self._config.vitamin_d_ramp_hours,
         )
         weather_vector = build_weather_vector(weather, targets)
+        self._last_weather_vector = weather_vector
 
         logger.info(
             "Mapped weather (%s, %.1fC, clouds=%d%%, precip=%.2fmm/h) -> "
@@ -365,6 +387,16 @@ class WeatherDJEngine:
                 targets=targets,
                 limit=needed,
                 exclude_track_ids=exclude_ids,
+            )
+
+        active_island = getattr(self._spotify_client, "last_active_island", None)
+        if isinstance(active_island, tuple) and len(active_island) == 3:
+            island_name, island_count, library_count = active_island
+            logger.info(
+                "Sonic island target: '%s' (%d/%d library tracks).",
+                island_name,
+                island_count,
+                library_count,
             )
 
         if not recommendations:

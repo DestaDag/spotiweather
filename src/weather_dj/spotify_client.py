@@ -4,10 +4,12 @@ import logging
 import math
 import random
 import re
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar
 
+import numpy as np
 import requests
 import spotipy
 from spotipy.exceptions import SpotifyException
@@ -20,6 +22,8 @@ from weather_dj.harmonic import (
     to_camelot,
 )
 from weather_dj.mapper import AudioTargets
+from weather_dj.skip_monitor import LiveSteeringState
+from weather_dj.vector_scorer import SonicIslandsModel, VectorScorer
 
 if TYPE_CHECKING:
     from weather_dj.library_db import LibraryCacheDB
@@ -37,6 +41,18 @@ REQUIRED_SCOPES = (
 )
 
 _PLAYLIST_URL_RE = re.compile(r"(?:playlist[/:])([A-Za-z0-9]+)")
+_WEATHER_VECTOR_KEYS = (
+    "valence",
+    "energy",
+    "acousticness",
+    "danceability",
+    "instrumentalness",
+    "tempo_norm",
+    "cloud_norm",
+    "precip_norm",
+    "temp_norm",
+    "daylight_factor",
+)
 
 
 class SpotifyClientError(RuntimeError):
@@ -140,6 +156,14 @@ class SpotifyPlaybackClient:
         library_sync_ttl_seconds: int = 21600,
         feedback_weight: float = 0.45,
         skip_cooldown_hours: int = 24,
+        library_zscore_blend: float = 0.60,
+        sonic_islands_count: int = 6,
+        sonic_island_bonus: float = 0.10,
+        skip_audio_sigma: float = 0.22,
+        skip_weather_sigma: float = 0.35,
+        skip_decay_half_life_hours: float = 72.0,
+        live_steering_strength: float = 0.30,
+        live_steering_ttl_seconds: int = 1800,
     ) -> None:
         self._max_retries = max_retries
         self._base_backoff = base_backoff_seconds
@@ -148,8 +172,21 @@ class SpotifyPlaybackClient:
         self._library_sync_ttl = library_sync_ttl_seconds
         self._feedback_weight = feedback_weight
         self._skip_cooldown_hours = skip_cooldown_hours
+        self._library_zscore_blend = library_zscore_blend
+        self._sonic_islands_count = sonic_islands_count
+        self._sonic_island_bonus = sonic_island_bonus
+        self._skip_audio_sigma = skip_audio_sigma
+        self._skip_weather_sigma = skip_weather_sigma
+        self._skip_decay_half_life_hours = skip_decay_half_life_hours
+        self._live_steering_strength = live_steering_strength
+        self._live_steering_ttl_seconds = live_steering_ttl_seconds
 
         self._playlist_tracks_cache: dict[str, tuple[float, list[TrackItem]]] = {}
+        self._library_vector_cache: dict[
+            str, tuple[float, list[str], np.ndarray, Optional[SonicIslandsModel]]
+        ] = {}
+        self.last_active_island: Optional[tuple[str, int, int]] = None
+        self._live_steering_state: Optional[LiveSteeringState] = None
         self._audio_features_cache: dict[str, dict[str, Any]] = {}
         self._audio_features_restricted = False
         self._artist_genres_cache: dict[str, tuple[str, ...]] = {}
@@ -171,6 +208,9 @@ class SpotifyPlaybackClient:
             status_retries=0,
             requests_timeout=10,
         )
+
+    def set_live_steering_state(self, state: LiveSteeringState) -> None:
+        self._live_steering_state = state
 
     def _execute_with_backoff(
         self, operation: str, func: Callable[..., T], *args: Any, **kwargs: Any
@@ -288,6 +328,7 @@ class SpotifyPlaybackClient:
                 }
                 if fetched:
                     self._library_db.upsert_audio_features(fetched)
+        self._library_vector_cache.pop(key, None)
 
         if self._audio_features_restricted and not self._artists_restricted:
             self._populate_artist_genres(tracks)
@@ -318,6 +359,8 @@ class SpotifyPlaybackClient:
     ) -> list[TrackItem]:
         exclude = exclude_track_ids or set()
         key = source_playlist.strip()
+        self.last_active_island = None
+        targets = self._apply_live_steering(targets, current_weather_vector)
 
         if self._library_db is not None:
             return self._get_recommendations_from_library_db(
@@ -438,6 +481,14 @@ class SpotifyPlaybackClient:
         )
 
         scoring_mode = "features" if has_features else ("genres" if has_genres else "metadata")
+        spatial_scores, active_island = self._score_cached_library(
+            source_key,
+            cached_rows,
+            eligible,
+            targets,
+            current_weather_vector,
+        )
+        self.last_active_island = active_island
         return self._select_harmonic_batch(
             eligible_pairs=eligible,
             targets=targets,
@@ -446,7 +497,142 @@ class SpotifyPlaybackClient:
             strict_harmonic=strict_harmonic,
             scoring_mode=scoring_mode,
             current_weather_vector=current_weather_vector,
+            spatial_scores=spatial_scores,
         )
+
+    def _apply_live_steering(
+        self,
+        targets: AudioTargets,
+        current_weather_vector: Optional[dict[str, float]],
+    ) -> AudioTargets:
+        if self._live_steering_state is None or not current_weather_vector:
+            return targets
+        base = VectorScorer.build_target_vector(targets)
+        weather = np.array(
+            [current_weather_vector.get(key, 0.5) for key in _WEATHER_VECTOR_KEYS],
+            dtype=np.float64,
+        )
+        effective, alpha = self._live_steering_state.effective_target(
+            base,
+            weather,
+            time.time(),
+            self._live_steering_strength,
+            self._live_steering_ttl_seconds,
+            self._skip_weather_sigma,
+        )
+        if alpha <= 0.0:
+            return targets
+        return dataclass_replace(
+            targets,
+            valence=float(np.clip(effective[0], 0.0, 1.0)),
+            energy=float(np.clip(effective[1], 0.0, 1.0)),
+            acousticness=float(np.clip(effective[2], 0.0, 1.0)),
+            danceability=float(np.clip(effective[3], 0.0, 1.0)),
+            instrumentalness=float(np.clip(effective[4], 0.0, 1.0)),
+            tempo_bpm=float(np.clip(effective[5], 0.0, 1.0) * 115.0 + 60.0),
+        )
+
+    def _score_cached_library(
+        self,
+        source_key: str,
+        cached_rows: list[tuple[TrackItem, Optional[dict[str, Any]]]],
+        eligible_rows: list[tuple[TrackItem, Optional[dict[str, Any]]]],
+        targets: AudioTargets,
+        current_weather_vector: Optional[dict[str, float]],
+    ) -> tuple[dict[str, float], Optional[tuple[str, int, int]]]:
+        if not cached_rows:
+            return {}, None
+        if self._library_db is None:
+            return {}, None
+
+        synced_at = self._library_db.get_source_sync_timestamp(source_key) or 0.0
+        cached = self._library_vector_cache.get(source_key)
+        if cached is None or cached[0] != synced_at:
+            library_ids = [track.track_id for track, _ in cached_rows]
+            matrix = np.stack(
+                [
+                    VectorScorer.build_audio_vector(track, params)
+                    for track, params in cached_rows
+                ]
+            )
+            library_z, _, _ = VectorScorer.standardize_library(matrix)
+            model = VectorScorer.fit_sonic_islands(
+                library_z, self._sonic_islands_count, max_iter=50, seed=42
+            )
+            cached = (synced_at, library_ids, matrix, model)
+            self._library_vector_cache[source_key] = cached
+
+        _, library_ids, library_matrix, model = cached
+        index_by_id = {track_id: index for index, track_id in enumerate(library_ids)}
+        candidate_indices = [
+            index_by_id[track.track_id]
+            for track, _ in eligible_rows
+            if track.track_id in index_by_id
+        ]
+        if not candidate_indices:
+            return {}, None
+        candidate_rows = [row for row in eligible_rows if row[0].track_id in index_by_id]
+        candidate_matrix = library_matrix[candidate_indices]
+        target = VectorScorer.build_target_vector(targets)
+        current_weather = np.array(
+            [current_weather_vector.get(key, 0.5) for key in _WEATHER_VECTOR_KEYS]
+            if current_weather_vector
+            else [0.5] * len(_WEATHER_VECTOR_KEYS),
+            dtype=np.float64,
+        )
+        now = time.time()
+        skip_events = self._library_db.get_active_spatial_skips(
+            now, self._skip_decay_half_life_hours
+        )
+        resonance_events = self._library_db.get_active_spatial_resonances(
+            now, self._skip_decay_half_life_hours
+        )
+        candidate_labels = model.labels[candidate_indices] if model is not None else None
+        scores = VectorScorer.score_candidates(
+            candidate_matrix=candidate_matrix,
+            target_vector=target,
+            current_weather_vec=current_weather,
+            skip_events=skip_events,
+            now_epoch=now,
+            audio_sigma=self._skip_audio_sigma,
+            weather_sigma=self._skip_weather_sigma,
+            half_life_hours=self._skip_decay_half_life_hours,
+            resonance_events=resonance_events,
+            library_matrix=library_matrix,
+            library_zscore_blend=self._library_zscore_blend,
+            sonic_islands_model=model,
+            sonic_island_bonus=self._sonic_island_bonus,
+            candidate_island_labels=candidate_labels,
+        )
+        spatial_scores = {
+            track.track_id: float(score)
+            for (track, _), score in zip(candidate_rows, scores)
+        }
+
+        active_island = None
+        if model is not None:
+            target_z = (target - 0.5) / 0.22
+            active_index = VectorScorer.active_island(model, target_z)
+            active_island = (
+                model.island_names[active_index],
+                int(np.count_nonzero(model.labels == active_index)),
+                len(model.labels),
+            )
+        return spatial_scores, active_island
+
+    def get_audio_vector_for_track(self, track: TrackItem) -> np.ndarray:
+        features = self._audio_features_cache.get(track.track_id)
+        if features is None and self._library_db is not None:
+            features = self._library_db.get_audio_params_for_track(track.track_id)
+        if features is None and not self._audio_features_restricted:
+            self._populate_audio_features([track])
+            features = self._audio_features_cache.get(track.track_id)
+        if features is not None and features.get("has_spotify_features") is None:
+            features = {**features, "has_spotify_features": True}
+        if features is not None and self._library_db is not None:
+            self._library_db.upsert_audio_features({track.track_id: features})
+            self._library_vector_cache.clear()
+        return VectorScorer.build_audio_vector(track, features)
 
     def _resolve_camelot_for_track(self, track_id: Optional[str]) -> Optional[CamelotKey]:
         if not track_id:
@@ -484,6 +670,7 @@ class SpotifyPlaybackClient:
         strict_harmonic: bool,
         scoring_mode: str,
         current_weather_vector: Optional[dict[str, float]] = None,
+        spatial_scores: Optional[dict[str, float]] = None,
     ) -> list[TrackItem]:
         anchor_camelot = self._resolve_camelot_for_track(anchor_track_id)
         remaining = list(eligible_pairs)
@@ -535,7 +722,15 @@ class SpotifyPlaybackClient:
                 self._skip_cooldown_hours,
             )
 
-            return base + mode_adj + harm_penalty + feedback_adj + random.uniform(0.0, 0.08)
+            spatial_adjustment = -1.5 * (spatial_scores or {}).get(track.track_id, 0.0)
+            return (
+                base
+                + mode_adj
+                + harm_penalty
+                + feedback_adj
+                + spatial_adjustment
+                + random.uniform(0.0, 0.08)
+            )
 
         for _ in range(min(limit, len(remaining))):
             pool = remaining

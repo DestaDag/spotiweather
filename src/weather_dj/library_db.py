@@ -135,6 +135,16 @@ class LibraryCacheDB:
                     weather_vector_json TEXT NOT NULL,
                     initial_weight REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS spatial_resonance_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_id TEXT NOT NULL,
+                    recorded_at REAL NOT NULL,
+                    source TEXT NOT NULL CHECK(source IN ('completion', 'manual_override')),
+                    audio_vector_json TEXT NOT NULL,
+                    weather_vector_json TEXT NOT NULL,
+                    initial_weight REAL NOT NULL
+                );
                 """
             )
             for col_ddl in (
@@ -164,6 +174,14 @@ class LibraryCacheDB:
                 (source_key,),
             ).fetchone()
         return row is not None
+
+    def get_source_sync_timestamp(self, source_key: str) -> Optional[float]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_synced_at FROM sync_state WHERE source_key = ?",
+                (source_key,),
+            ).fetchone()
+        return float(row["last_synced_at"]) if row is not None else None
 
     def upsert_source_tracks(self, source_key: str, tracks: list[TrackItem]) -> None:
         now = time.time()
@@ -600,6 +618,82 @@ class LibraryCacheDB:
                     expired_ids,
                 )
 
+        return results
+
+    def record_spatial_resonance(
+        self,
+        track_id: str,
+        source: str,
+        audio_vector: list[float],
+        weather_vector: list[float],
+        initial_weight: float,
+        recorded_at: Optional[float] = None,
+    ) -> None:
+        if source not in {"completion", "manual_override"}:
+            raise ValueError(f"Unsupported spatial resonance source: {source!r}")
+        at = time.time() if recorded_at is None else float(recorded_at)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO spatial_resonance_events (
+                    track_id, recorded_at, source, audio_vector_json,
+                    weather_vector_json, initial_weight
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    track_id,
+                    at,
+                    source,
+                    json.dumps(audio_vector),
+                    json.dumps(weather_vector),
+                    float(initial_weight),
+                ),
+            )
+
+    def get_active_spatial_resonances(
+        self,
+        now_epoch: Optional[float] = None,
+        half_life_hours: float = 72.0,
+        min_active_weight: float = 0.01,
+    ) -> list[dict[str, Any]]:
+        import math
+
+        now = time.time() if now_epoch is None else float(now_epoch)
+        ln2 = math.log(2)
+        results: list[dict[str, Any]] = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM spatial_resonance_events ORDER BY recorded_at DESC"
+            ).fetchall()
+
+        expired_ids: list[int] = []
+        for row in rows:
+            recorded_at = float(row["recorded_at"])
+            initial_weight = float(row["initial_weight"])
+            age_hours = max(0.0, (now - recorded_at) / 3600.0)
+            weight = initial_weight * math.exp(-ln2 * age_hours / half_life_hours)
+            if weight < min_active_weight:
+                expired_ids.append(int(row["id"]))
+                continue
+            results.append(
+                {
+                    "track_id": str(row["track_id"]),
+                    "recorded_at": recorded_at,
+                    "source": str(row["source"]),
+                    "audio_vector": json.loads(row["audio_vector_json"]),
+                    "weather_vector": json.loads(row["weather_vector_json"]),
+                    "initial_weight": initial_weight,
+                    "current_weight": weight,
+                }
+            )
+
+        if expired_ids:
+            with self._lock, self._conn:
+                placeholders = ",".join("?" for _ in expired_ids)
+                self._conn.execute(
+                    f"DELETE FROM spatial_resonance_events WHERE id IN ({placeholders})",
+                    expired_ids,
+                )
         return results
 
     def get_gloom_streak_hours(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -114,6 +115,14 @@ class AppConfig:
     skip_weather_sigma: float = 0.35
     skip_initial_weight: float = 0.55
     skip_decay_half_life_hours: float = 72.0
+    resonance_completion_threshold: float = 0.85
+    resonance_initial_weight: float = 0.35
+    manual_override_weight: float = 0.75
+    live_steering_strength: float = 0.30
+    live_steering_ttl_seconds: int = 1800
+    library_zscore_blend: float = 0.60
+    sonic_islands_count: int = 6
+    sonic_island_bonus: float = 0.10
 
     # Vitamin D Counter-Weather Mode
     vitamin_d_enabled: bool = True
@@ -159,6 +168,38 @@ class AppConfig:
             raise ConfigurationError("QUEUE_MODE must be 'managed' or 'total'.")
 
         source_playlist = os.getenv("SPOTIFY_SOURCE_PLAYLIST_ID", "").strip() or None
+
+        resonance_completion_threshold = _float_env(
+            "RESONANCE_COMPLETION_THRESHOLD", 0.85, minimum=0.50
+        )
+        if (
+            not math.isfinite(resonance_completion_threshold)
+            or resonance_completion_threshold <= 0.50
+            or resonance_completion_threshold >= 0.99
+        ):
+            raise ConfigurationError("RESONANCE_COMPLETION_THRESHOLD must be > 0.50 and < 0.99")
+        resonance_initial_weight = _float_env(
+            "RESONANCE_INITIAL_WEIGHT", 0.35, minimum=0.0
+        )
+        manual_override_weight = _float_env("MANUAL_OVERRIDE_WEIGHT", 0.75, minimum=0.0)
+        live_steering_strength = _float_env(
+            "LIVE_STEERING_STRENGTH", 0.30, minimum=0.0
+        )
+        if not math.isfinite(live_steering_strength) or live_steering_strength > 0.85:
+            raise ConfigurationError("LIVE_STEERING_STRENGTH must be <= 0.85")
+        library_zscore_blend = _float_env("LIBRARY_ZSCORE_BLEND", 0.60, minimum=0.0)
+        if not math.isfinite(library_zscore_blend) or library_zscore_blend > 1.0:
+            raise ConfigurationError("LIBRARY_ZSCORE_BLEND must be <= 1.0")
+        sonic_islands_count = _int_env("SONIC_ISLANDS_COUNT", 6, minimum=2)
+        if sonic_islands_count > 12:
+            raise ConfigurationError("SONIC_ISLANDS_COUNT must be <= 12")
+        sonic_island_bonus = _float_env("SONIC_ISLAND_BONUS", 0.10, minimum=0.0)
+        if not math.isfinite(sonic_island_bonus) or sonic_island_bonus > 0.5:
+            raise ConfigurationError("SONIC_ISLAND_BONUS must be <= 0.5")
+        if not math.isfinite(resonance_initial_weight):
+            raise ConfigurationError("RESONANCE_INITIAL_WEIGHT must be finite")
+        if not math.isfinite(manual_override_weight):
+            raise ConfigurationError("MANUAL_OVERRIDE_WEIGHT must be finite")
         
         return cls(
             owm_api_key=_require_env("OWM_API_KEY"),
@@ -196,6 +237,14 @@ class AppConfig:
             skip_weather_sigma=_float_env("SKIP_WEATHER_SIGMA", 0.35, minimum=0.01),
             skip_initial_weight=_float_env("SKIP_INITIAL_WEIGHT", 0.55, minimum=0.0),
             skip_decay_half_life_hours=_float_env("SKIP_DECAY_HALF_LIFE_HOURS", 72.0, minimum=1.0),
+            resonance_completion_threshold=resonance_completion_threshold,
+            resonance_initial_weight=resonance_initial_weight,
+            manual_override_weight=manual_override_weight,
+            live_steering_strength=live_steering_strength,
+            live_steering_ttl_seconds=_int_env("LIVE_STEERING_TTL_SECONDS", 1800, minimum=60),
+            library_zscore_blend=library_zscore_blend,
+            sonic_islands_count=sonic_islands_count,
+            sonic_island_bonus=sonic_island_bonus,
             vitamin_d_enabled=_bool_env("VITAMIN_D_ENABLED", True),
             vitamin_d_threshold_hours=_float_env("VITAMIN_D_THRESHOLD_HOURS", 48.0, minimum=1.0),
             vitamin_d_ramp_hours=_float_env("VITAMIN_D_RAMP_HOURS", 24.0, minimum=1.0),
