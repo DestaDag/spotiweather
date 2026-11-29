@@ -4,11 +4,28 @@ import json
 import sqlite3
 import threading
 import time
+from datetime import timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from weather_dj.spotify_client import TrackItem
+    from weather_dj.weather_client import WeatherData
+
+
+_GLOOMY_CONDITIONS: frozenset[str] = frozenset(
+    {"rain", "drizzle", "thunderstorm", "snow", "mist", "fog", "haze"}
+)
+
+
+def is_gloomy_weather(weather: WeatherData) -> bool:
+    """Return True when atmospheric conditions represent overcast, wet, or gloomy weather."""
+    return (
+        weather.cloud_cover_pct >= 65
+        or weather.precipitation_mm_h > 0.0
+        or weather.condition_main.lower() in _GLOOMY_CONDITIONS
+        or (200 <= weather.condition_id < 782)
+    )
 
 
 class LibraryCacheDB:
@@ -98,6 +115,26 @@ class LibraryCacheDB:
 
                 CREATE INDEX IF NOT EXISTS idx_track_feedback_track_created
                     ON track_feedback (track_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS weather_history (
+                    observed_at REAL PRIMARY KEY,
+                    location_name TEXT,
+                    condition_main TEXT,
+                    cloud_cover_pct INTEGER,
+                    precipitation_mm_h REAL,
+                    temperature_c REAL,
+                    is_gloomy INTEGER NOT NULL CHECK(is_gloomy IN (0, 1))
+                );
+
+                CREATE TABLE IF NOT EXISTS spatial_skip_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_id TEXT NOT NULL,
+                    skipped_at REAL NOT NULL,
+                    completion_ratio REAL NOT NULL,
+                    audio_vector_json TEXT NOT NULL,
+                    weather_vector_json TEXT NOT NULL,
+                    initial_weight REAL NOT NULL
+                );
                 """
             )
             for col_ddl in (
@@ -456,6 +493,153 @@ class LibraryCacheDB:
                         }
                     )
         return result
+
+    def record_weather_observation(self, weather: WeatherData, is_gloomy: bool) -> None:
+        dt = weather.observed_at
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        observed_epoch = dt.timestamp()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO weather_history (
+                    observed_at,
+                    location_name,
+                    condition_main,
+                    cloud_cover_pct,
+                    precipitation_mm_h,
+                    temperature_c,
+                    is_gloomy
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    observed_epoch,
+                    weather.location_name,
+                    weather.condition_main,
+                    int(weather.cloud_cover_pct),
+                    float(weather.precipitation_mm_h),
+                    float(weather.temperature_c),
+                    1 if is_gloomy else 0,
+                ),
+            )
+
+    def record_spatial_skip(
+        self,
+        track_id: str,
+        completion_ratio: float,
+        audio_vector: list[float],
+        weather_vector: list[float],
+        initial_weight: float,
+        skipped_at: Optional[float] = None,
+    ) -> None:
+        at = time.time() if skipped_at is None else skipped_at
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO spatial_skip_events (
+                    track_id, skipped_at, completion_ratio, audio_vector_json,
+                    weather_vector_json, initial_weight
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    track_id,
+                    at,
+                    completion_ratio,
+                    json.dumps(audio_vector),
+                    json.dumps(weather_vector),
+                    initial_weight,
+                ),
+            )
+
+    def get_active_spatial_skips(
+        self,
+        now_epoch: Optional[float] = None,
+        half_life_hours: float = 72.0,
+        min_active_weight: float = 0.01,
+    ) -> list[dict[str, Any]]:
+        now = time.time() if now_epoch is None else now_epoch
+        import math
+
+        ln2 = math.log(2)
+        results: list[dict[str, Any]] = []
+
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM spatial_skip_events ORDER BY skipped_at DESC"
+            ).fetchall()
+
+        expired_ids = []
+        for row in rows:
+            t_k = float(row["skipped_at"])
+            w_0 = float(row["initial_weight"])
+            # w_k(t) = w_0 * exp(-ln2 * (t - t_k) / (3600 * T_1/2))
+            dt_hours = max(0.0, (now - t_k) / 3600.0)
+            weight = w_0 * math.exp(-ln2 * dt_hours / half_life_hours)
+
+            if weight < min_active_weight:
+                expired_ids.append(row["id"])
+                continue
+
+            results.append(
+                {
+                    "track_id": row["track_id"],
+                    "skipped_at": t_k,
+                    "completion_ratio": row["completion_ratio"],
+                    "audio_vector": json.loads(row["audio_vector_json"]),
+                    "weather_vector": json.loads(row["weather_vector_json"]),
+                    "initial_weight": w_0,
+                    "current_weight": weight,
+                }
+            )
+
+        if expired_ids:
+            with self._lock, self._conn:
+                placeholders = ",".join("?" for _ in expired_ids)
+                self._conn.execute(
+                    f"DELETE FROM spatial_skip_events WHERE id IN ({placeholders})",
+                    expired_ids,
+                )
+
+        return results
+
+    def get_gloom_streak_hours(
+        self,
+        now_epoch: Optional[float] = None,
+        max_gap_hours: float = 36.0,
+    ) -> float:
+        reference_now = time.time() if now_epoch is None else float(now_epoch)
+        max_gap_seconds = max(0.0, float(max_gap_hours)) * 3600.0
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT observed_at, is_gloomy
+                FROM weather_history
+                ORDER BY observed_at DESC
+                """
+            ).fetchall()
+
+        if not rows:
+            return 0.0
+
+        latest_ts = float(rows[0]["observed_at"])
+        if int(rows[0]["is_gloomy"]) != 1:
+            return 0.0
+        if (reference_now - latest_ts) > max_gap_seconds:
+            return 0.0
+
+        earliest_ts = latest_ts
+        prev_ts = latest_ts
+        for row in rows[1:]:
+            if int(row["is_gloomy"]) != 1:
+                break
+            ts = float(row["observed_at"])
+            if (prev_ts - ts) > max_gap_seconds:
+                break
+            earliest_ts = ts
+            prev_ts = ts
+
+        return max(0.0, (latest_ts - earliest_ts) / 3600.0)
 
     def close(self) -> None:
         with self._lock:

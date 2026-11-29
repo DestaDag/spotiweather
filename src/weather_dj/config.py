@@ -55,6 +55,19 @@ def _float_env(name: str, default: float, minimum: float = 0.0) -> float:
     return value
 
 
+def _bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(
+        f"Environment variable {name} must be a boolean (true/false), got {raw!r}"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class AppConfig:
     # OpenWeatherMap
@@ -92,6 +105,21 @@ class AppConfig:
     # Logging
     log_level: str
     log_format: str
+
+    # Spatial Skip Learning
+    skip_monitor_enabled: bool = True
+    skip_poll_interval_seconds: float = 4.0
+    skip_completion_threshold: float = 0.35
+    skip_audio_sigma: float = 0.22
+    skip_weather_sigma: float = 0.35
+    skip_initial_weight: float = 0.55
+    skip_decay_half_life_hours: float = 72.0
+
+    # Vitamin D Counter-Weather Mode
+    vitamin_d_enabled: bool = True
+    vitamin_d_threshold_hours: float = 48.0
+    vitamin_d_ramp_hours: float = 24.0
+    vitamin_d_max_gap_hours: float = 36.0
 
     @classmethod
     def from_env(cls, env_file: Optional[Path] = None) -> "AppConfig":
@@ -161,4 +189,15 @@ class AppConfig:
             skip_cooldown_hours=_int_env("SKIP_COOLDOWN_HOURS", 24, minimum=0),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
             log_format=log_format,
+            skip_monitor_enabled=_bool_env("SKIP_MONITOR_ENABLED", True),
+            skip_poll_interval_seconds=_float_env("SKIP_POLL_INTERVAL_SECONDS", 4.0, minimum=2.0),
+            skip_completion_threshold=_float_env("SKIP_COMPLETION_THRESHOLD", 0.35, minimum=0.05), # capped in validator if needed
+            skip_audio_sigma=_float_env("SKIP_AUDIO_SIGMA", 0.22, minimum=0.01),
+            skip_weather_sigma=_float_env("SKIP_WEATHER_SIGMA", 0.35, minimum=0.01),
+            skip_initial_weight=_float_env("SKIP_INITIAL_WEIGHT", 0.55, minimum=0.0),
+            skip_decay_half_life_hours=_float_env("SKIP_DECAY_HALF_LIFE_HOURS", 72.0, minimum=1.0),
+            vitamin_d_enabled=_bool_env("VITAMIN_D_ENABLED", True),
+            vitamin_d_threshold_hours=_float_env("VITAMIN_D_THRESHOLD_HOURS", 48.0, minimum=1.0),
+            vitamin_d_ramp_hours=_float_env("VITAMIN_D_RAMP_HOURS", 24.0, minimum=1.0),
+            vitamin_d_max_gap_hours=_float_env("VITAMIN_D_MAX_GAP_HOURS", 36.0, minimum=0.0),
         )

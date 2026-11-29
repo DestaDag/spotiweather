@@ -155,6 +155,7 @@ class SpotifyPlaybackClient:
         self._artist_genres_cache: dict[str, tuple[str, ...]] = {}
         self._artists_restricted: bool = False
         self._selected_camelot_cache: dict[str, Optional[CamelotKey]] = {}
+        self._lock = threading.RLock()
 
         auth_manager = SpotifyOAuth(
             client_id=client_id,
@@ -177,7 +178,8 @@ class SpotifyPlaybackClient:
         attempt = 0
         while True:
             try:
-                return func(*args, **kwargs)
+                with self._lock:
+                    return func(*args, **kwargs)
             except SpotifyException as exc:
                 status = exc.http_status
                 is_rate_limited = status == 429

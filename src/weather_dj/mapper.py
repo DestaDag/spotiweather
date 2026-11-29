@@ -21,6 +21,8 @@ class AudioTargets:
     solar_elevation_deg: float = 15.0
     preferred_mode: Optional[int] = None   # 0=minor, 1=major, None=neutral
     mode_bias_strength: float = 0.0
+    vitamin_d_factor: float = 0.0
+    gloom_streak_hours: float = 0.0
 
 
 def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -108,6 +110,9 @@ class WeatherAudioMapper:
         self,
         weather: WeatherData,
         now_utc: Optional[datetime] = None,
+        gloom_streak_hours: float = 0.0,
+        vitamin_d_threshold_hours: float = 48.0,
+        vitamin_d_ramp_hours: float = 24.0,
     ) -> AudioTargets:
         dt_utc = now_utc or datetime.now(timezone.utc)
         if dt_utc.tzinfo is None:
@@ -239,6 +244,43 @@ class WeatherAudioMapper:
             preferred_mode = None
             mode_bias_strength = 0.0
 
+        # 6. Vitamin D counter-weather uplift for multi-day gloom streaks
+        is_current_gloomy = (
+            weather.cloud_cover_pct >= 65
+            or weather.precipitation_mm_h > 0.0
+            or condition in {"rain", "drizzle", "thunderstorm", "snow", "mist", "fog", "haze"}
+            or (200 <= cid < 782)
+        )
+        effective_streak = max(0.0, float(gloom_streak_hours))
+        if is_current_gloomy and effective_streak >= vitamin_d_threshold_hours:
+            vitamin_d_factor = _clamp(
+                (effective_streak - vitamin_d_threshold_hours) / max(vitamin_d_ramp_hours, 1e-6)
+            )
+        else:
+            vitamin_d_factor = 0.0
+
+        if vitamin_d_factor > 0.0:
+            night_moderation = 1.0 - (0.30 * late_night_factor)
+            valence += 0.36 * vitamin_d_factor * night_moderation
+            energy += 0.18 * vitamin_d_factor
+            danceability += 0.16 * vitamin_d_factor
+            tempo += 12.0 * vitamin_d_factor
+            instrumentalness -= 0.14 * vitamin_d_factor * (1.0 - 0.5 * late_night_factor)
+            acousticness += (0.45 - acousticness) * (0.70 * vitamin_d_factor)
+
+            if vitamin_d_factor >= 0.4:
+                preferred_mode = 1
+                mode_bias_strength = _clamp(0.45 + 0.35 * vitamin_d_factor)
+
+            uplift_genres: list[str] = []
+            for genre in ("soul", "pop", "indie", *seed_genres):
+                if genre not in uplift_genres:
+                    uplift_genres.append(genre)
+                if len(uplift_genres) == 5:
+                    break
+            seed_genres = tuple(uplift_genres)
+            mood_profile = f"{mood_profile}+vitamin-d"
+
         return AudioTargets(
             valence=round(_clamp(valence), 3),
             energy=round(_clamp(energy), 3),
@@ -251,6 +293,8 @@ class WeatherAudioMapper:
             solar_elevation_deg=solar_elev,
             preferred_mode=preferred_mode,
             mode_bias_strength=round(mode_bias_strength, 3),
+            vitamin_d_factor=round(vitamin_d_factor, 3),
+            gloom_streak_hours=round(effective_streak, 2),
         )
 
     def _select_genres_and_profile(

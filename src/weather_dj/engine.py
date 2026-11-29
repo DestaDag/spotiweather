@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from weather_dj.config import AppConfig
-from weather_dj.library_db import LibraryCacheDB
+from weather_dj.library_db import LibraryCacheDB, is_gloomy_weather
 from weather_dj.mapper import WeatherAudioMapper, build_weather_vector
+from weather_dj.vector_scorer import VectorScorer
 from weather_dj.spotify_client import (
     PlaybackState,
     QueueState,
@@ -57,6 +58,11 @@ class WeatherDJEngine:
         self._observed_feedback_logged: bool = False
         self._previous_upcoming_head: Optional[TrackItem] = None
         self._last_poll_at: Optional[float] = None
+        self._vector_cache: dict[str, tuple[int, np.ndarray]] = {}
+
+    def get_current_weather_vector(self) -> np.ndarray:
+        weather = self._weather_client.get_current_weather()
+        return VectorScorer.build_weather_state_vector(weather)
 
     def stop(self) -> None:
         logger.info("Shutdown signal received; stopping WeatherDJEngine.")
@@ -278,12 +284,27 @@ class WeatherDJEngine:
         )
 
         weather = self._weather_client.get_current_weather()
-        targets = self._mapper.map_weather_to_audio(weather, now_utc=datetime.now(timezone.utc))
+        gloom_streak_hours = 0.0
+        if self._library_db is not None:
+            self._library_db.record_weather_observation(weather, is_gloomy_weather(weather))
+            if self._config.vitamin_d_enabled:
+                gloom_streak_hours = self._library_db.get_gloom_streak_hours(
+                    max_gap_hours=self._config.vitamin_d_max_gap_hours
+                )
+
+        targets = self._mapper.map_weather_to_audio(
+            weather,
+            now_utc=datetime.now(timezone.utc),
+            gloom_streak_hours=gloom_streak_hours,
+            vitamin_d_threshold_hours=self._config.vitamin_d_threshold_hours,
+            vitamin_d_ramp_hours=self._config.vitamin_d_ramp_hours,
+        )
         weather_vector = build_weather_vector(weather, targets)
 
         logger.info(
             "Mapped weather (%s, %.1fC, clouds=%d%%, precip=%.2fmm/h) -> "
-            "profile=%s [valence=%.2f, energy=%.2f, acoustic=%.2f, dance=%.2f, instrumental=%.2f, tempo=%.1f, sun=%.1fdeg, seeds=%s]",
+            "profile=%s [valence=%.2f, energy=%.2f, acoustic=%.2f, dance=%.2f, instrumental=%.2f, "
+            "tempo=%.1f, sun=%.1fdeg, gloom_streak=%.1fh, vitamin_d=%.2f, seeds=%s]",
             weather.condition_main,
             weather.temperature_c,
             weather.cloud_cover_pct,
@@ -296,8 +317,17 @@ class WeatherDJEngine:
             targets.instrumentalness,
             targets.tempo_bpm,
             targets.solar_elevation_deg,
+            targets.gloom_streak_hours,
+            targets.vitamin_d_factor,
             ",".join(targets.seed_genres),
         )
+        if targets.vitamin_d_factor > 0.0:
+            logger.info(
+                "Vitamin D counter-weather mode active (gloom_streak=%.1fh, factor=%.2f): "
+                "lifting targets toward warm, uplifting tracks.",
+                targets.gloom_streak_hours,
+                targets.vitamin_d_factor,
+            )
 
         exclude_ids: set[str] = set(self._recently_queued_ids)
         if playback.current_track:
