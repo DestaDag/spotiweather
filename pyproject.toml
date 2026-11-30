@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spotiweather"
+version = "1.0.0"
+description = "Weather-reactive Spotify playback daemon"
+requires-python = ">=3.10"
+dependencies = [
+    "spotipy>=2.24.0",
+    "requests>=2.31.0",
+    "python-dotenv>=1.0.1",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+spotiweather = "weather_dj.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,97 +1,111 @@
 # SpotiWeather (Weather DJ)
 
-A weather-reactive Spotify queue daemon that continuously samples local atmospheric conditions and queues mood-matched tracks into your active Spotify playback without interrupting the currently playing song.
+[![CI](https://github.com/DestaDag/spotiweather/actions/workflows/ci.yml/badge.svg)](https://github.com/DestaDag/spotiweather/actions/workflows/ci.yml)
 
----
+A weather-reactive Spotify queue daemon. SpotiWeather reads local weather and active Spotify playback, then tops up the queue with tracks selected to fit both the weather and the music already in context. It does not interrupt the currently playing track.
 
-## Overview & Architecture
+## Architecture and features
 
-SpotiWeather is organized around four core runtime modules (backed by a local SQLite library cache):
+- **Weather client** — Fetches current conditions from OpenWeatherMap with a pooled HTTP session, retries, and an in-memory TTL cache.
+- **Weather mapper** — Maps temperature, clouds, precipitation, wind, weather condition, solar elevation, and local time into Spotify audio targets and seed genres. A persistent weather-observation history can activate Vitamin D counter-weather uplift after a configurable gloom streak.
+- **SQLite library cache** — Stores source and harvested context tracks, audio features and artist genres, sync timestamps, queue history, playback feedback, weather observations, and spatial resonance events. Uses SQLite WAL mode.
+- **Context co-pilot** — Follows the currently playing playlist or album when enabled. Readable contexts contribute tracks directly; restricted playlist contexts are harvested from visible playback/queue tracks and cached incrementally. Context and fallback-library picks are combined using the configured ratio.
+- **Spotify playback client** — Handles OAuth, playback and queue inspection, and queue updates. It retries rate-limited/transient API requests and ranks library candidates using audio features where available, then artist genres or track metadata. Harmonic mixing uses Camelot-compatible keys when key metadata is available.
+- **Vector scoring** — `vector_scorer.py` uses NumPy audio vectors to blend weather targets with the current track, live manual steering, and context vibe. Candidate selection can incorporate cached-library similarity, Sonic Islands, persisted spatial skip penalties, and positive resonance signals with exponential decay.
+- **Harmonic mixing** — `harmonic.py` converts Spotify key/mode metadata to Camelot notation and identifies compatible keys for sequential track selection.
+- **Playback feedback and live steering** — `skip_monitor.py` tracks KEEP/SKIP feedback for queued selections, records positive resonance for sufficiently completed daemon selections, and detects manual playback overrides for short-lived steering. The active scoring path applies persisted feedback and resonance data to candidate selection.
+- **Configuration, CLI, and logging** — `config.py` loads and validates environment settings; `main.py` provides the `spotiweather` CLI and wires runtime services; `logging_setup.py` supports text and JSON log formats. `__init__.py` exposes the package version.
 
-- **`weather_client.py`** (`WeatherClient`): Fetches current weather from OpenWeatherMap (`/data/2.5/weather`) with connection pooling, retries, TTL caching, and daily request-quota protection persisted in `.weather_cache.json`.
-- **`mapper.py`** (`WeatherAudioMapper`): Deterministically maps temperature, cloud cover, precipitation, wind speed, and weather condition codes into `AudioTargets` (`valence`, `energy`, `acousticness`, `danceability`, `tempo_bpm`, `seed_genres`, and `mood_profile`).
-- **`spotify_client.py`** (`SpotifyPlaybackClient`): Spotipy OAuth 2.0 wrapper with explicit HTTP 429 `Retry-After` backoff, playback/queue inspection, 3-tier track scoring (audio features → artist genres → local duration/popularity metadata heuristic), and SQLite cache integration.
-- **`engine.py`** (`WeatherDJEngine`): Polls active Spotify playback at `POLL_INTERVAL_SECONDS`; when the upcoming queue drops below `MIN_QUEUE_THRESHOLD`, it fetches weather, computes audio targets, selects non-recent tracks, and enqueues `TRACKS_TO_ENQUEUE` tracks.
-- **`library_db.py`** (`LibraryCacheDB`): Persistent SQLite (`WAL` mode) cache for source playlist tracks, audio parameters, sync timestamps, and `queue_history` deduplication across restarts.
+```mermaid
+flowchart LR
+    OWM[OpenWeatherMap current conditions] --> Mapper[WeatherAudioMapper]
+    History[(SQLite weather history)] --> Mapper
+    Spotify[Spotify playback and queue] --> Engine[WeatherDJEngine]
+    Mapper --> Targets[Weather audio targets]
+    Engine --> Context[Context playlist and live-queue harvesting]
+    Context <--> Library[(SQLite LibraryCacheDB)]
+    Library --> Candidates[Candidate library]
+    Targets --> Scoring[Vector and candidate scoring]
+    Spotify --> Scoring
+    Candidates --> Scoring
+    Scoring --> Queue[Spotify queue]
+    Queue --> Spotify
+    Spotify --> Feedback[Playback feedback monitor]
+    Feedback --> Library
+    Library --> Scoring
+```
 
----
+### Configuration notes
+
+`OWM_MAX_DAILY_REQUESTS` and `OWM_CACHE_PATH` are currently parsed configuration values but are not wired into the weather client. Weather responses are cached in memory for `WEATHER_CACHE_TTL_SECONDS`; there is no persisted daily quota enforcement. Likewise, `SKIP_MONITOR_ENABLED`, `SKIP_POLL_INTERVAL_SECONDS`, `SKIP_COMPLETION_THRESHOLD`, and `SKIP_INITIAL_WEIGHT` are parsed but are not currently wired into the playback cycle. They remain in `.env.example` to reflect the full configuration parser.
 
 ## Prerequisites
 
-- **Python 3.10+**
-- **Spotify Premium account** (required by the Spotify Web API to read/modify the playback queue)
-- **OpenWeatherMap API key** (free tier works; protected by local caching and daily quota limits)
-- **Spotify Developer App** configured with Redirect URI:
-  `http://127.0.0.1:8888/callback`
+- Python 3.10 or newer
+- Spotify account and a Spotify Developer application with the redirect URI `http://127.0.0.1:8888/callback`
+- OpenWeatherMap API key
+- Spotify Premium may be required for Spotify playback queue control, depending on the account and API access
 
----
+## Installation and configuration
 
-## Installation & Configuration
+Linux/macOS:
 
-### Linux / macOS
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -e ".[dev]"
 cp .env.example .env
 ```
 
-### Windows (PowerShell)
+Windows PowerShell:
+
 ```powershell
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -e ".[dev]"
 copy .env.example .env
 ```
 
-Edit `.env` and fill in your `OWM_API_KEY`, location (`OWM_CITY` or `OWM_LAT` / `OWM_LON`), `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, and `SPOTIFY_SOURCE_PLAYLIST_ID`.
+For a runtime-only installation, use `pip install -e .` instead. Edit `.env` and set `OWM_API_KEY`, either `OWM_CITY` or both `OWM_LAT` and `OWM_LON`, plus `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, and `SPOTIFY_REDIRECT_URI`. `SPOTIFY_SOURCE_PLAYLIST_ID` is optional; `liked` selects Liked Songs.
 
----
+## Running
 
-## Running the App
+Start playback in Spotify on the device you want the daemon to manage. Use `--env-file` when the `.env` file is not in the working directory.
 
-Make sure Spotify is open and actively playing a track on a device before running `--once` or daemon mode.
-
-### Linux / macOS
 ```bash
-# Force-sync your source playlist / liked songs into the local SQLite cache
-PYTHONPATH=src python -m weather_dj.main --env-file .env --sync-library
+# Inspect supported options
+spotiweather --help
 
-# Run a single inspection & queue cycle and exit
-PYTHONPATH=src python -m weather_dj.main --env-file .env --once
+# Run one inspection/queue cycle
+spotiweather --env-file .env --once
 
-# Run continuously as a background daemon
-PYTHONPATH=src python -m weather_dj.main --env-file .env
+# Keep managing the queue
+spotiweather --env-file .env
+
+# Force-refresh the configured source library into SQLite, then exit
+spotiweather --env-file .env --sync-library
+
+# Inspect Sonic Islands in the cached source library, then exit
+spotiweather --env-file .env --islands
 ```
 
-### Windows (PowerShell)
-```powershell
-$env:PYTHONPATH = "src"
+After editable installation, the module invocation is also available:
 
-# Force-sync your source playlist / liked songs into the local SQLite cache
-python -m weather_dj.main --env-file .env --sync-library
-
-# Run a single inspection & queue cycle and exit
+```bash
 python -m weather_dj.main --env-file .env --once
-
-# Run continuously as a background daemon
-python -m weather_dj.main --env-file .env
 ```
 
----
+## Queue and library behavior
 
-## Operational Notes
+- `QUEUE_MODE=managed` (default) counts Weather DJ tracks and active manually queued tracks toward the replenishment threshold. `QUEUE_MODE=total` counts every upcoming track Spotify returns.
+- When following a directly readable playlist or album, `CONTEXT_PLAYLIST_RATIO` controls the share of the requested batch drawn from that context; remaining picks come from `SPOTIFY_SOURCE_PLAYLIST_ID` when configured. If a personalized Spotify playlist cannot be read, visible context tracks are harvested and used to mirror its vibe.
+- Current-track, manual-queue, and context-vibe steering weights adjust the target vector. Harmonic selection anchors to a relevant queued track or the currently playing track when key metadata is available.
+- `LIBRARY_DB_PATH` defaults to `.library_cache.sqlite3`; `LIBRARY_SYNC_TTL_SECONDS` defaults to six hours. `--sync-library` forces a source refresh. Local cache and OAuth token files are ignored by Git.
 
-- **`QUEUE_MODE=managed` vs `total`**:
-  Spotify's `/me/player/queue` endpoint returns not only explicitly queued tracks, but also upcoming context tracks from the active playlist or album.
-  - `managed` (default) counts only tracks queued by Weather DJ (tracked via `queue_history`), ensuring weather-matched tracks keep replenishing even when playing from a large playlist.
-  - `total` counts all upcoming tracks returned by Spotify's queue endpoint.
+## Tests
 
-- **Source Playlist (`SPOTIFY_SOURCE_PLAYLIST_ID`)**:
-  Set `SPOTIFY_SOURCE_PLAYLIST_ID=liked` to draw from your Liked Songs, or pass a user-created playlist ID/URL. Spotify-owned algorithmic playlists (such as `37i9dQZF...` mixes/radio) return `0` tracks to apps in Spotify Development Mode.
+Run the test suite from the repository root:
 
-- **OpenWeatherMap Daily Quota Protection**:
-  `WEATHER_CACHE_TTL_SECONDS` (default `300`s) avoids redundant weather requests between poll cycles, and `OWM_MAX_DAILY_REQUESTS` (default `1000`) enforces a hard daily ceiling persisted in `.weather_cache.json`.
-
-- **Local SQLite Library Cache**:
-  `LIBRARY_DB_PATH` (default `.library_cache.sqlite3`) and `LIBRARY_SYNC_TTL_SECONDS` (default `21600`s / 6 hours) cache playlist tracks and audio metadata locally so cycles score tracks without repeated Spotify API calls and gracefully fall back to stale cache data during network outages or HTTP 429 rate limits.
+```bash
+pytest -v
+```
