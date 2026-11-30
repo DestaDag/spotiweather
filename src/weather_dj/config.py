@@ -30,6 +30,21 @@ def _optional_float(name: str) -> Optional[float]:
         raise ConfigurationError(f"Environment variable {name} must be a float, got {raw!r}") from exc
 
 
+def _optional_int(name: str, minimum: int, maximum: int) -> Optional[int]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
+    if value < minimum or value > maximum:
+        raise ConfigurationError(
+            f"Environment variable {name} must be between {minimum} and {maximum}, got {value}"
+        )
+    return value
+
+
 def _int_env(name: str, default: int, minimum: int = 1) -> int:
     raw = os.getenv(name, "").strip()
     if not raw:
@@ -135,6 +150,9 @@ class AppConfig:
     context_follow_enabled: bool = True
     context_playlist_ratio: float = 0.70
     context_vibe_steering_weight: float = 0.35
+    spotify_refresh_token: Optional[str] = None
+    spotify_open_browser: bool = True
+    http_port: Optional[int] = None
 
     @classmethod
     def from_env(cls, env_file: Optional[Path] = None) -> "AppConfig":
@@ -174,6 +192,8 @@ class AppConfig:
             raise ConfigurationError("QUEUE_MODE must be 'managed' or 'total'.")
 
         source_playlist = os.getenv("SPOTIFY_SOURCE_PLAYLIST_ID", "").strip() or None
+        refresh_token = os.getenv("SPOTIFY_REFRESH_TOKEN", "").strip() or None
+        http_port = _optional_int("PORT", minimum=0, maximum=65535)
 
         resonance_completion_threshold = _float_env(
             "RESONANCE_COMPLETION_THRESHOLD", 0.85, minimum=0.50
@@ -251,6 +271,11 @@ class AppConfig:
             spotify_client_secret=_require_env("SPOTIFY_CLIENT_SECRET"),
             spotify_redirect_uri=_require_env("SPOTIFY_REDIRECT_URI"),
             spotify_cache_path=os.getenv("SPOTIFY_CACHE_PATH", ".spotify_token_cache").strip(),
+            spotify_refresh_token=refresh_token,
+            spotify_open_browser=_bool_env(
+                "SPOTIFY_OPEN_BROWSER", default="PORT" not in os.environ
+            ),
+            http_port=http_port,
             #spotify_source_playlist_id=os.getenv("SPOTIFY_SOURCE_PLAYLIST_ID"),
             spotify_source_playlist_id=source_playlist,
             fallback_seed_genres=genres[:5],

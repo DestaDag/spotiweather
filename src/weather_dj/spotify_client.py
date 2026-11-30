@@ -167,6 +167,8 @@ class SpotifyPlaybackClient:
         skip_decay_half_life_hours: float = 72.0,
         live_steering_strength: float = 0.30,
         live_steering_ttl_seconds: int = 1800,
+        open_browser: bool = True,
+        refresh_token: Optional[str] = None,
     ) -> None:
         self._max_retries = max_retries
         self._base_backoff = base_backoff_seconds
@@ -204,14 +206,29 @@ class SpotifyPlaybackClient:
             redirect_uri=redirect_uri,
             scope=REQUIRED_SCOPES,
             cache_path=cache_path,
-            open_browser=True,
+            open_browser=open_browser,
         )
+        self._auth_manager = auth_manager
+        cached_token = auth_manager.cache_handler.get_cached_token()
+        if refresh_token and (
+            cached_token is None or not cached_token.get("refresh_token")
+        ):
+            auth_manager.refresh_access_token(refresh_token)
         self._sp = spotipy.Spotify(
             auth_manager=auth_manager,
             retries=0,
             status_retries=0,
             requests_timeout=10,
         )
+
+    def export_refresh_token(self) -> Optional[str]:
+        token_info = self._auth_manager.cache_handler.get_cached_token()
+        if token_info is None or not token_info.get("refresh_token"):
+            token_info = self._auth_manager.get_access_token(as_dict=True)
+        if token_info is None:
+            return None
+        refresh_token = token_info.get("refresh_token")
+        return str(refresh_token) if refresh_token else None
 
     def set_live_steering_state(self, state: LiveSteeringState) -> None:
         self._live_steering_state = state

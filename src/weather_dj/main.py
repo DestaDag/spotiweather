@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import signal
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,37 @@ from weather_dj.vector_scorer import VectorScorer
 from weather_dj.weather_client import WeatherClient
 
 logger = logging.getLogger(__name__)
+
+
+def _start_http_server(port: int) -> tuple[ThreadingHTTPServer, threading.Thread]:
+    class HealthRequestHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path not in {"/", "/health"}:
+                self.send_error(404)
+                return
+
+            body = json.dumps({"status": "ok", "service": "spotiweather"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format: str, *_args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthRequestHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _stop_http_server(
+    server: ThreadingHTTPServer, thread: threading.Thread
+) -> None:
+    server.shutdown()
+    server.server_close()
+    thread.join()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -46,6 +80,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Inspect Sonic Islands in the cached source library and exit.",
     )
+    parser.add_argument(
+        "--http-port",
+        type=int,
+        default=None,
+        help="Start a health server on this port (overrides PORT).",
+    )
+    parser.add_argument(
+        "--print-refresh-token",
+        action="store_true",
+        help="Print the Spotify refresh token from the OAuth cache and exit.",
+    )
     return parser.parse_args(argv)
 
 
@@ -59,6 +104,22 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     configure_logging(level=config.log_level, fmt=config.log_format)
+
+    if args.print_refresh_token:
+        spotify_client = SpotifyPlaybackClient(
+            client_id=config.spotify_client_id,
+            client_secret=config.spotify_client_secret,
+            redirect_uri=config.spotify_redirect_uri,
+            cache_path=config.spotify_cache_path,
+            open_browser=config.spotify_open_browser,
+            refresh_token=config.spotify_refresh_token,
+        )
+        refresh_token = spotify_client.export_refresh_token()
+        if not refresh_token:
+            print("No Spotify refresh token is available.", file=sys.stderr)
+            return 1
+        print(refresh_token)
+        return 0
 
     library_db = LibraryCacheDB(db_path=config.library_db_path)
     if args.islands:
@@ -138,7 +199,14 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _handle_shutdown)
     signal.signal(signal.SIGTERM, _handle_shutdown)
 
+    http_server = None
+    http_thread = None
+    http_port = args.http_port if args.http_port is not None else config.http_port
     try:
+        if http_port is not None:
+            http_server, http_thread = _start_http_server(http_port)
+            logger.info("Health server listening on port %d.", http_server.server_address[1])
+
         if args.sync_library:
             if not config.spotify_source_playlist_id:
                 logger.error("SPOTIFY_SOURCE_PLAYLIST_ID is not configured; cannot sync library.")
@@ -155,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             engine.run_forever()
     finally:
+        if http_server is not None and http_thread is not None:
+            _stop_http_server(http_server, http_thread)
         weather_client.close()
         library_db.close()
 

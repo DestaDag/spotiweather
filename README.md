@@ -68,6 +68,24 @@ copy .env.example .env
 
 For a runtime-only installation, use `pip install -e .` instead. Edit `.env` and set `OWM_API_KEY`, either `OWM_CITY` or both `OWM_LAT` and `OWM_LON`, plus `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, and `SPOTIFY_REDIRECT_URI`. `SPOTIFY_SOURCE_PLAYLIST_ID` is optional; `liked` selects Liked Songs.
 
+## Deploying to Render Free
+
+The included [render.yaml](./render.yaml) defines a free Python web service. Before deploying, authorize the Spotify app locally so `.spotify_token_cache` is created, then print its refresh token:
+
+```bash
+spotiweather --print-refresh-token
+```
+
+In the Spotify Developer dashboard, keep the configured redirect URI (normally `http://127.0.0.1:8888/callback`) registered for the local authorization flow. In Render, create a Blueprint from this repository and add these environment variables to the service:
+
+- `OWM_API_KEY` and either `OWM_CITY` or both `OWM_LAT` and `OWM_LON`
+- `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, and `SPOTIFY_REDIRECT_URI`
+- `SPOTIFY_REFRESH_TOKEN` with the value printed above
+
+Render injects `PORT`; SpotiWeather defaults `SPOTIFY_OPEN_BROWSER` to `false` when that variable is present and serves `GET /` and `GET /health` for health checks. Keep the refresh token private and rotate it if exposed.
+
+Render Free services can spin down after inactivity. To reduce idle spin-downs, create an UptimeRobot HTTP(s) monitor for `https://<your-service>.onrender.com/health` and set its interval to five minutes. This is best-effort; free-tier availability and spin-down behavior remain controlled by Render.
+
 ## Running
 
 Start playback in Spotify on the device you want the daemon to manage. Use `--env-file` when the `.env` file is not in the working directory.
@@ -87,6 +105,9 @@ spotiweather --env-file .env --sync-library
 
 # Inspect Sonic Islands in the cached source library, then exit
 spotiweather --env-file .env --islands
+
+# Print the cached Spotify refresh token for a headless deployment
+spotiweather --print-refresh-token
 ```
 
 After editable installation, the module invocation is also available:
