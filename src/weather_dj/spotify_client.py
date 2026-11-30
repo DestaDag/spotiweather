@@ -129,6 +129,7 @@ class PlaybackState:
     device_name: Optional[str]
     current_track: Optional[TrackItem]
     progress_ms: int
+    context_uri: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,6 +286,7 @@ class SpotifyPlaybackClient:
             device_name=device.get("name"),
             current_track=self._parse_track(raw.get("item")),
             progress_ms=int(raw.get("progress_ms") or 0),
+            context_uri=(raw.get("context") or {}).get("uri"),
         )
 
     def get_queue(self) -> QueueState:
@@ -356,11 +358,15 @@ class SpotifyPlaybackClient:
         anchor_track_id: Optional[str] = None,
         strict_harmonic: bool = True,
         current_weather_vector: Optional[dict[str, float]] = None,
+        target_vector_override: Optional[np.ndarray] = None,
     ) -> list[TrackItem]:
         exclude = exclude_track_ids or set()
         key = source_playlist.strip()
         self.last_active_island = None
-        targets = self._apply_live_steering(targets, current_weather_vector)
+        if target_vector_override is None:
+            targets = self._apply_live_steering(targets, current_weather_vector)
+        else:
+            targets = self._targets_with_vector(targets, target_vector_override)
 
         if self._library_db is not None:
             return self._get_recommendations_from_library_db(
@@ -620,7 +626,7 @@ class SpotifyPlaybackClient:
             )
         return spatial_scores, active_island
 
-    def get_audio_vector_for_track(self, track: TrackItem) -> np.ndarray:
+    def get_track_audio_vector(self, track: TrackItem) -> np.ndarray:
         features = self._audio_features_cache.get(track.track_id)
         if features is None and self._library_db is not None:
             features = self._library_db.get_audio_params_for_track(track.track_id)
@@ -629,10 +635,31 @@ class SpotifyPlaybackClient:
             features = self._audio_features_cache.get(track.track_id)
         if features is not None and features.get("has_spotify_features") is None:
             features = {**features, "has_spotify_features": True}
+            self._audio_features_cache[track.track_id] = features
         if features is not None and self._library_db is not None:
-            self._library_db.upsert_audio_features({track.track_id: features})
+            if features.get("has_spotify_features"):
+                self._library_db.upsert_audio_features({track.track_id: features})
             self._library_vector_cache.clear()
         return VectorScorer.build_audio_vector(track, features)
+
+    def get_audio_vector_for_track(self, track: TrackItem) -> np.ndarray:
+        return self.get_track_audio_vector(track)
+
+    @staticmethod
+    def _targets_with_vector(targets: AudioTargets, vector: np.ndarray) -> AudioTargets:
+        target = np.asarray(vector, dtype=np.float64)
+        if target.shape != (6,) or not np.all(np.isfinite(target)):
+            raise ValueError("target_vector_override must be a finite vector with shape (6,)")
+        target = np.clip(target, 0.0, 1.0)
+        return dataclass_replace(
+            targets,
+            valence=float(target[0]),
+            energy=float(target[1]),
+            acousticness=float(target[2]),
+            danceability=float(target[3]),
+            instrumentalness=float(target[4]),
+            tempo_bpm=float(target[5] * 115.0 + 60.0),
+        )
 
     def _resolve_camelot_for_track(self, track_id: Optional[str]) -> Optional[CamelotKey]:
         if not track_id:
@@ -1000,7 +1027,10 @@ class SpotifyPlaybackClient:
         targets: AudioTargets,
         limit: int = 10,
         exclude_track_ids: Optional[set[str]] = None,
+        target_vector_override: Optional[np.ndarray] = None,
     ) -> list[TrackItem]:
+        if target_vector_override is not None:
+            targets = self._targets_with_vector(targets, target_vector_override)
         exclude = exclude_track_ids or set()
         fetch_limit = min(max(limit * 2, 10), 100)
 

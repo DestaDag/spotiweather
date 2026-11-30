@@ -11,7 +11,7 @@ import numpy as np
 
 from weather_dj.config import AppConfig
 from weather_dj.library_db import LibraryCacheDB, is_gloomy_weather
-from weather_dj.mapper import WeatherAudioMapper, build_weather_vector
+from weather_dj.mapper import AudioTargets, WeatherAudioMapper, build_weather_vector
 from weather_dj.skip_monitor import LiveSteeringState, PlaybackSkipMonitor
 from weather_dj.vector_scorer import VectorScorer
 from weather_dj.spotify_client import (
@@ -24,6 +24,54 @@ from weather_dj.spotify_client import (
 from weather_dj.weather_client import WeatherClient, WeatherServiceError
 
 logger = logging.getLogger(__name__)
+
+_WEATHER_VECTOR_KEYS = (
+    "valence",
+    "energy",
+    "acousticness",
+    "danceability",
+    "instrumentalness",
+    "tempo_norm",
+    "cloud_norm",
+    "precip_norm",
+    "temp_norm",
+    "daylight_factor",
+)
+
+
+def detect_manual_queue_additions(
+    prev_context_uri: Optional[str],
+    curr_context_uri: Optional[str],
+    prev_upcoming_ids: list[str],
+    curr_upcoming_tracks: tuple[TrackItem, ...] | list[TrackItem],
+    daemon_queued_ids: set[str] | deque[str],
+) -> list[TrackItem]:
+    """Identify user insertions without mistaking a changed playlist tail for them."""
+    daemon_ids = set(daemon_queued_ids)
+    if curr_context_uri is None:
+        return [
+            track for track in curr_upcoming_tracks
+            if track.track_id not in daemon_ids
+        ]
+    if not prev_upcoming_ids or curr_context_uri != prev_context_uri:
+        return []
+
+    previous_ids = set(prev_upcoming_ids)
+    last_surviving_index = max(
+        (
+            index
+            for index, track in enumerate(curr_upcoming_tracks)
+            if track.track_id in previous_ids
+        ),
+        default=-1,
+    )
+    additions: list[TrackItem] = []
+    for index, track in enumerate(curr_upcoming_tracks):
+        if track.track_id in daemon_ids or track.track_id in previous_ids:
+            continue
+        if len(prev_upcoming_ids) < 20 or index < last_surviving_index:
+            additions.append(track)
+    return additions
 
 
 class WeatherDJEngine:
@@ -57,6 +105,10 @@ class WeatherDJEngine:
         if self._library_db is not None:
             recent = self._library_db.get_recently_queued_ids(config.recent_history_limit)
             self._recently_queued_ids.extend(reversed(recent))
+        self._prev_context_uri: Optional[str] = None
+        self._prev_upcoming_ids: list[str] = []
+        self._user_queued_ids: set[str] = set()
+        self._user_queued_vectors: dict[str, np.ndarray] = {}
         self._last_idle_reason: Optional[str] = None
         self._observed_track_id: Optional[str] = None
         self._observed_track_name: str = ""
@@ -229,6 +281,66 @@ class WeatherDJEngine:
         else:
             logger.debug(message, *args)
 
+    def _record_manual_queue_additions(
+        self,
+        tracks: list[TrackItem],
+        weather_vector: dict[str, float],
+    ) -> None:
+        if not tracks:
+            return
+        weather_array = np.array(
+            [weather_vector.get(key, 0.5) for key in _WEATHER_VECTOR_KEYS],
+            dtype=np.float64,
+        )
+        audio_vectors: list[np.ndarray] = []
+        for track in tracks:
+            logger.info(
+                "Detected manual queue addition: '%s' — adapting mood & anchor.",
+                track.display_name,
+            )
+            audio = self._spotify_client.get_track_audio_vector(track)
+            audio_vectors.append(audio)
+            self._user_queued_ids.add(track.track_id)
+            self._user_queued_vectors[track.track_id] = audio
+            if self._library_db is not None:
+                self._library_db.record_spatial_resonance(
+                    track.track_id,
+                    "manual_queue",
+                    audio.tolist(),
+                    weather_array.tolist(),
+                    self._config.manual_queue_resonance_weight,
+                )
+        centroid = np.mean(np.stack(audio_vectors), axis=0)
+        self._live_steering.activate(centroid, weather_array)
+
+    def _build_adapted_target_vector(
+        self,
+        targets: AudioTargets,
+        playback: PlaybackState,
+        weather_vector: dict[str, float],
+    ) -> np.ndarray:
+        target = VectorScorer.build_target_vector(targets)
+        if playback.current_track is not None:
+            current_audio = self._spotify_client.get_track_audio_vector(playback.current_track)
+            weight = self._config.current_track_steering_weight
+            target = (1.0 - weight) * target + weight * current_audio
+        weather = np.array(
+            [weather_vector.get(key, 0.5) for key in _WEATHER_VECTOR_KEYS],
+            dtype=np.float64,
+        )
+        target, _ = self._live_steering.effective_target(
+            target,
+            weather,
+            time.time(),
+            max(
+                self._config.manual_queue_steering_weight,
+                self._config.live_steering_strength,
+            ),
+            self._config.live_steering_ttl_seconds,
+            self._config.skip_weather_sigma,
+        )
+        return np.clip(target, 0.0, 1.0)
+
     def run_forever(self) -> None:
         logger.info(
             "WeatherDJEngine started (mode=%s, poll=%ds, min_queue=%d, enqueue_batch=%d, source_playlist=%s)",
@@ -273,15 +385,73 @@ class WeatherDJEngine:
 
         queue_state = self._spotify_client.get_queue()
         self._process_playback_feedback(playback, queue_state, now_mono)
+        manual_additions = detect_manual_queue_additions(
+            self._prev_context_uri,
+            playback.context_uri,
+            self._prev_upcoming_ids,
+            queue_state.upcoming_tracks,
+            set(self._recently_queued_ids),
+        )
+        if playback.context_uri is None:
+            manual_additions = [
+                track
+                for track in manual_additions
+                if track.track_id not in self._user_queued_ids
+            ]
+        self._prev_context_uri = playback.context_uri
+        self._prev_upcoming_ids = [
+            track.track_id for track in queue_state.upcoming_tracks
+        ]
+        currently_upcoming_ids = set(self._prev_upcoming_ids)
+        self._user_queued_ids.update(track.track_id for track in manual_additions)
+        self._user_queued_ids.intersection_update(currently_upcoming_ids)
+        self._user_queued_vectors = {
+            track_id: vector
+            for track_id, vector in self._user_queued_vectors.items()
+            if track_id in currently_upcoming_ids
+        }
         if self._config.queue_mode == "managed":
             upcoming_count = sum(
                 1 for track in queue_state.upcoming_tracks
                 if track.track_id in self._recently_queued_ids
+                or track.track_id in self._user_queued_ids
             )
             queue_label = "weather-queued"
         else:
             upcoming_count = len(queue_state.upcoming_tracks)
             queue_label = "total upcoming"
+
+        if upcoming_count >= self._config.min_queue_threshold and not manual_additions:
+            self._log_idle_once(
+                f"healthy:{upcoming_count}",
+                "Queue has %d %s tracks (threshold=%d) on '%s'; waiting until below %d.",
+                upcoming_count,
+                queue_label,
+                self._config.min_queue_threshold,
+                playback.device_name or playback.device_id,
+                self._config.min_queue_threshold,
+            )
+            return
+
+        weather = self._weather_client.get_current_weather()
+        gloom_streak_hours = 0.0
+        if self._library_db is not None:
+            self._library_db.record_weather_observation(weather, is_gloomy_weather(weather))
+            if self._config.vitamin_d_enabled:
+                gloom_streak_hours = self._library_db.get_gloom_streak_hours(
+                    max_gap_hours=self._config.vitamin_d_max_gap_hours
+                )
+
+        targets = self._mapper.map_weather_to_audio(
+            weather,
+            now_utc=datetime.now(timezone.utc),
+            gloom_streak_hours=gloom_streak_hours,
+            vitamin_d_threshold_hours=self._config.vitamin_d_threshold_hours,
+            vitamin_d_ramp_hours=self._config.vitamin_d_ramp_hours,
+        )
+        weather_vector = build_weather_vector(weather, targets)
+        self._last_weather_vector = weather_vector
+        self._record_manual_queue_additions(manual_additions, weather_vector)
 
         if upcoming_count >= self._config.min_queue_threshold:
             self._log_idle_once(
@@ -303,25 +473,6 @@ class WeatherDJEngine:
             self._config.min_queue_threshold,
             playback.device_name or playback.device_id,
         )
-
-        weather = self._weather_client.get_current_weather()
-        gloom_streak_hours = 0.0
-        if self._library_db is not None:
-            self._library_db.record_weather_observation(weather, is_gloomy_weather(weather))
-            if self._config.vitamin_d_enabled:
-                gloom_streak_hours = self._library_db.get_gloom_streak_hours(
-                    max_gap_hours=self._config.vitamin_d_max_gap_hours
-                )
-
-        targets = self._mapper.map_weather_to_audio(
-            weather,
-            now_utc=datetime.now(timezone.utc),
-            gloom_streak_hours=gloom_streak_hours,
-            vitamin_d_threshold_hours=self._config.vitamin_d_threshold_hours,
-            vitamin_d_ramp_hours=self._config.vitamin_d_ramp_hours,
-        )
-        weather_vector = build_weather_vector(weather, targets)
-        self._last_weather_vector = weather_vector
 
         logger.info(
             "Mapped weather (%s, %.1fC, clouds=%d%%, precip=%.2fmm/h) -> "
@@ -355,6 +506,9 @@ class WeatherDJEngine:
         if playback.current_track:
             exclude_ids.add(playback.current_track.track_id)
         exclude_ids.update(track.track_id for track in queue_state.upcoming_tracks)
+        target_vector_override = self._build_adapted_target_vector(
+            targets, playback, weather_vector
+        )
 
         needed = max(
             self._config.tracks_to_enqueue,
@@ -363,12 +517,18 @@ class WeatherDJEngine:
 
         if self._config.spotify_source_playlist_id:
             anchor_track_id: Optional[str] = None
-            if self._config.queue_mode == "managed":
-                for queued_track in reversed(queue_state.upcoming_tracks):
-                    if queued_track.track_id in self._recently_queued_ids:
-                        anchor_track_id = queued_track.track_id
-                        break
-            elif queue_state.upcoming_tracks:
+            for queued_track in reversed(queue_state.upcoming_tracks):
+                if (
+                    queued_track.track_id in self._recently_queued_ids
+                    or queued_track.track_id in self._user_queued_ids
+                ):
+                    anchor_track_id = queued_track.track_id
+                    break
+            if (
+                anchor_track_id is None
+                and self._config.queue_mode != "managed"
+                and queue_state.upcoming_tracks
+            ):
                 anchor_track_id = queue_state.upcoming_tracks[-1].track_id
 
             if anchor_track_id is None and playback.current_track:
@@ -381,12 +541,14 @@ class WeatherDJEngine:
                 exclude_track_ids=exclude_ids,
                 anchor_track_id=anchor_track_id,
                 current_weather_vector=weather_vector,
+                target_vector_override=target_vector_override,
             )
         else:
             recommendations = self._spotify_client.get_recommendations(
                 targets=targets,
                 limit=needed,
                 exclude_track_ids=exclude_ids,
+                target_vector_override=target_vector_override,
             )
 
         active_island = getattr(self._spotify_client, "last_active_island", None)

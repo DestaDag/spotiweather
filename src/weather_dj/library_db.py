@@ -140,7 +140,7 @@ class LibraryCacheDB:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     track_id TEXT NOT NULL,
                     recorded_at REAL NOT NULL,
-                    source TEXT NOT NULL CHECK(source IN ('completion', 'manual_override')),
+                    source TEXT NOT NULL CHECK(source IN ('completion', 'manual_override', 'manual_queue')),
                     audio_vector_json TEXT NOT NULL,
                     weather_vector_json TEXT NOT NULL,
                     initial_weight REAL NOT NULL
@@ -156,6 +156,35 @@ class LibraryCacheDB:
                     self._conn.execute(col_ddl)
                 except sqlite3.OperationalError:
                     pass
+            resonance_schema = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'spatial_resonance_events'"
+            ).fetchone()
+            if resonance_schema and "manual_queue" not in str(resonance_schema["sql"]):
+                self._conn.execute("ALTER TABLE spatial_resonance_events RENAME TO spatial_resonance_events_old")
+                self._conn.execute(
+                    """
+                    CREATE TABLE spatial_resonance_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        track_id TEXT NOT NULL,
+                        recorded_at REAL NOT NULL,
+                        source TEXT NOT NULL CHECK(source IN ('completion', 'manual_override', 'manual_queue')),
+                        audio_vector_json TEXT NOT NULL,
+                        weather_vector_json TEXT NOT NULL,
+                        initial_weight REAL NOT NULL
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO spatial_resonance_events
+                        (id, track_id, recorded_at, source, audio_vector_json,
+                         weather_vector_json, initial_weight)
+                    SELECT id, track_id, recorded_at, source, audio_vector_json,
+                           weather_vector_json, initial_weight
+                    FROM spatial_resonance_events_old
+                    """
+                )
+                self._conn.execute("DROP TABLE spatial_resonance_events_old")
 
     def is_source_fresh(self, source_key: str, ttl_seconds: int) -> bool:
         with self._lock:
@@ -629,7 +658,7 @@ class LibraryCacheDB:
         initial_weight: float,
         recorded_at: Optional[float] = None,
     ) -> None:
-        if source not in {"completion", "manual_override"}:
+        if source not in {"completion", "manual_override", "manual_queue"}:
             raise ValueError(f"Unsupported spatial resonance source: {source!r}")
         at = time.time() if recorded_at is None else float(recorded_at)
         with self._lock, self._conn:

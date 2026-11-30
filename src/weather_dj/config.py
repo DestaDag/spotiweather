@@ -129,6 +129,9 @@ class AppConfig:
     vitamin_d_threshold_hours: float = 48.0
     vitamin_d_ramp_hours: float = 24.0
     vitamin_d_max_gap_hours: float = 36.0
+    current_track_steering_weight: float = 0.20
+    manual_queue_steering_weight: float = 0.45
+    manual_queue_resonance_weight: float = 0.70
 
     @classmethod
     def from_env(cls, env_file: Optional[Path] = None) -> "AppConfig":
@@ -200,6 +203,27 @@ class AppConfig:
             raise ConfigurationError("RESONANCE_INITIAL_WEIGHT must be finite")
         if not math.isfinite(manual_override_weight):
             raise ConfigurationError("MANUAL_OVERRIDE_WEIGHT must be finite")
+        current_track_steering_weight = _float_env(
+            "CURRENT_TRACK_STEERING_WEIGHT", 0.20, minimum=0.0
+        )
+        if (
+            not math.isfinite(current_track_steering_weight)
+            or current_track_steering_weight > 0.70
+        ):
+            raise ConfigurationError("CURRENT_TRACK_STEERING_WEIGHT must be <= 0.70")
+        manual_queue_steering_weight = _float_env(
+            "MANUAL_QUEUE_STEERING_WEIGHT", 0.45, minimum=0.0
+        )
+        if (
+            not math.isfinite(manual_queue_steering_weight)
+            or manual_queue_steering_weight > 0.85
+        ):
+            raise ConfigurationError("MANUAL_QUEUE_STEERING_WEIGHT must be <= 0.85")
+        manual_queue_resonance_weight = _float_env(
+            "MANUAL_QUEUE_RESONANCE_WEIGHT", 0.70, minimum=0.0
+        )
+        if not math.isfinite(manual_queue_resonance_weight):
+            raise ConfigurationError("MANUAL_QUEUE_RESONANCE_WEIGHT must be finite")
         
         return cls(
             owm_api_key=_require_env("OWM_API_KEY"),
@@ -249,4 +273,7 @@ class AppConfig:
             vitamin_d_threshold_hours=_float_env("VITAMIN_D_THRESHOLD_HOURS", 48.0, minimum=1.0),
             vitamin_d_ramp_hours=_float_env("VITAMIN_D_RAMP_HOURS", 24.0, minimum=1.0),
             vitamin_d_max_gap_hours=_float_env("VITAMIN_D_MAX_GAP_HOURS", 36.0, minimum=0.0),
+            current_track_steering_weight=current_track_steering_weight,
+            manual_queue_steering_weight=manual_queue_steering_weight,
+            manual_queue_resonance_weight=manual_queue_resonance_weight,
         )
