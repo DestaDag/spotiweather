@@ -318,12 +318,16 @@ class WeatherDJEngine:
         targets: AudioTargets,
         playback: PlaybackState,
         weather_vector: dict[str, float],
+        context_vibe: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         target = VectorScorer.build_target_vector(targets)
         if playback.current_track is not None:
             current_audio = self._spotify_client.get_track_audio_vector(playback.current_track)
             weight = self._config.current_track_steering_weight
             target = (1.0 - weight) * target + weight * current_audio
+        if context_vibe is not None:
+            weight = float(np.clip(self._config.context_vibe_steering_weight, 0.0, 0.80))
+            target = (1.0 - weight) * target + weight * context_vibe
         weather = np.array(
             [weather_vector.get(key, 0.5) for key in _WEATHER_VECTOR_KEYS],
             dtype=np.float64,
@@ -340,6 +344,81 @@ class WeatherDJEngine:
             self._config.skip_weather_sigma,
         )
         return np.clip(target, 0.0, 1.0)
+
+    def _active_context_uri(self, playback: PlaybackState) -> Optional[str]:
+        context_uri = playback.context_uri
+        if (
+            not self._config.context_follow_enabled
+            or not context_uri
+            or ":collection" in context_uri.lower()
+        ):
+            return None
+        source = self._config.spotify_source_playlist_id
+        if source:
+            source = source.strip()
+            source_id = source.rsplit("/", 1)[-1].split("?", 1)[0]
+            context_id = context_uri.split(":", 2)[-1]
+            if context_uri == source or (
+                context_uri.startswith("spotify:playlist:")
+                and context_id == source_id
+            ):
+                return None
+        return context_uri
+
+    def _harvest_active_context(
+        self,
+        playback: PlaybackState,
+        queue_state: QueueState,
+    ) -> list[TrackItem]:
+        context_uri = self._active_context_uri(playback)
+        if context_uri is None:
+            return []
+        excluded_ids = set(self._recently_queued_ids) | self._user_queued_ids
+        observed_tracks: list[TrackItem] = []
+        if playback.current_track is not None:
+            observed_tracks.append(playback.current_track)
+        observed_tracks.extend(queue_state.upcoming_tracks)
+        context_tracks = [
+            track for track in observed_tracks if track.track_id not in excluded_ids
+        ]
+        if self._library_db is not None and context_tracks:
+            added = self._library_db.append_context_tracks(context_uri, context_tracks)
+            if added:
+                logger.info(
+                    "Harvested %d new tracks from active context '%s'.",
+                    added,
+                    context_uri,
+                )
+        return context_tracks
+
+    def _fallback_recommendations(
+        self,
+        targets: AudioTargets,
+        limit: int,
+        exclude_ids: set[str],
+        target_vector: np.ndarray,
+        weather_vector: dict[str, float],
+        anchor_track_id: Optional[str],
+    ) -> list[TrackItem]:
+        if limit <= 0:
+            return []
+        source_playlist = self._config.spotify_source_playlist_id
+        if source_playlist:
+            return self._spotify_client.get_playlist_recommendations(
+                source_playlist=source_playlist,
+                targets=targets,
+                limit=limit,
+                exclude_track_ids=exclude_ids,
+                anchor_track_id=anchor_track_id,
+                current_weather_vector=weather_vector,
+                target_vector_override=target_vector,
+            )
+        return self._spotify_client.get_recommendations(
+            targets=targets,
+            limit=limit,
+            exclude_track_ids=exclude_ids,
+            target_vector_override=target_vector,
+        )
 
     def run_forever(self) -> None:
         logger.info(
@@ -404,12 +483,41 @@ class WeatherDJEngine:
         ]
         currently_upcoming_ids = set(self._prev_upcoming_ids)
         self._user_queued_ids.update(track.track_id for track in manual_additions)
-        self._user_queued_ids.intersection_update(currently_upcoming_ids)
+        active_user_ids = currently_upcoming_ids.copy()
+        if (
+            playback.current_track is not None
+            and playback.current_track.track_id in self._user_queued_ids
+        ):
+            active_user_ids.add(playback.current_track.track_id)
+        self._user_queued_ids.intersection_update(active_user_ids)
         self._user_queued_vectors = {
             track_id: vector
             for track_id, vector in self._user_queued_vectors.items()
-            if track_id in currently_upcoming_ids
+            if track_id in active_user_ids
         }
+        visible_context_tracks = self._harvest_active_context(playback, queue_state)
+        context_uri = self._active_context_uri(playback)
+        context_pool: list[TrackItem] = []
+        context_is_direct = False
+        if context_uri is not None:
+            context_pool, context_is_direct = self._spotify_client.load_context_pool(
+                context_uri
+            )
+            if not context_is_direct and visible_context_tracks:
+                context_pool = list(
+                    {
+                        track.track_id: track
+                        for track in [*context_pool, *visible_context_tracks]
+                    }.values()
+                )
+            logger.info(
+                "Following active %s '%s' (%d tracks).",
+                "direct playlist/album"
+                if context_is_direct
+                else "live-harvested personalized mix",
+                context_uri,
+                len(context_pool),
+            )
         if self._config.queue_mode == "managed":
             upcoming_count = sum(
                 1 for track in queue_state.upcoming_tracks
@@ -506,49 +614,96 @@ class WeatherDJEngine:
         if playback.current_track:
             exclude_ids.add(playback.current_track.track_id)
         exclude_ids.update(track.track_id for track in queue_state.upcoming_tracks)
-        target_vector_override = self._build_adapted_target_vector(
-            targets, playback, weather_vector
-        )
-
         needed = max(
             self._config.tracks_to_enqueue,
             self._config.min_queue_threshold - upcoming_count,
         )
 
-        if self._config.spotify_source_playlist_id:
-            anchor_track_id: Optional[str] = None
-            for queued_track in reversed(queue_state.upcoming_tracks):
-                if (
-                    queued_track.track_id in self._recently_queued_ids
-                    or queued_track.track_id in self._user_queued_ids
-                ):
-                    anchor_track_id = queued_track.track_id
-                    break
+        anchor_track_id: Optional[str] = None
+        for queued_track in reversed(queue_state.upcoming_tracks):
             if (
-                anchor_track_id is None
-                and self._config.queue_mode != "managed"
-                and queue_state.upcoming_tracks
+                queued_track.track_id in self._recently_queued_ids
+                or queued_track.track_id in self._user_queued_ids
             ):
-                anchor_track_id = queue_state.upcoming_tracks[-1].track_id
+                anchor_track_id = queued_track.track_id
+                break
+        if (
+            anchor_track_id is None
+            and self._config.queue_mode != "managed"
+            and queue_state.upcoming_tracks
+        ):
+            anchor_track_id = queue_state.upcoming_tracks[-1].track_id
+        if anchor_track_id is None and playback.current_track:
+            anchor_track_id = playback.current_track.track_id
 
-            if anchor_track_id is None and playback.current_track:
-                anchor_track_id = playback.current_track.track_id
-
-            recommendations = self._spotify_client.get_playlist_recommendations(
-                source_playlist=self._config.spotify_source_playlist_id,
-                targets=targets,
-                limit=needed,
-                exclude_track_ids=exclude_ids,
-                anchor_track_id=anchor_track_id,
-                current_weather_vector=weather_vector,
-                target_vector_override=target_vector_override,
+        context_vibe: Optional[np.ndarray] = None
+        if context_uri is not None:
+            context_vibe = self._spotify_client.compute_context_vibe_centroid(
+                visible_context_tracks or context_pool
             )
+        target_vector_override = self._build_adapted_target_vector(
+            targets, playback, weather_vector, context_vibe
+        )
+
+        if context_uri is not None:
+            context_limit = int(
+                round(
+                    needed
+                    * float(np.clip(self._config.context_playlist_ratio, 0.0, 1.0))
+                )
+            )
+            recommendations = (
+                self._spotify_client.get_recommendations_from_tracks(
+                    tracks=context_pool,
+                    targets=targets,
+                    limit=context_limit,
+                    exclude_track_ids=exclude_ids,
+                    anchor_track_id=anchor_track_id,
+                    current_weather_vector=weather_vector,
+                    target_vector_override=target_vector_override,
+                )
+                if context_limit and context_pool
+                else []
+            )
+            fallback_exclude_ids = exclude_ids | {
+                track.track_id for track in recommendations
+            }
+            recommendations.extend(
+                self._fallback_recommendations(
+                    targets,
+                    needed - len(recommendations),
+                    fallback_exclude_ids,
+                    target_vector_override,
+                    weather_vector,
+                    anchor_track_id,
+                )
+            )
+            if len(recommendations) < needed and context_pool:
+                context_exclude_ids = exclude_ids | {
+                    track.track_id for track in recommendations
+                }
+                recommendations.extend(
+                    self._spotify_client.get_recommendations_from_tracks(
+                        tracks=context_pool,
+                        targets=targets,
+                        limit=needed - len(recommendations),
+                        exclude_track_ids=context_exclude_ids,
+                        anchor_track_id=anchor_track_id,
+                        current_weather_vector=weather_vector,
+                        target_vector_override=target_vector_override,
+                    )
+                )
         else:
-            recommendations = self._spotify_client.get_recommendations(
+            target_vector_override = self._build_adapted_target_vector(
+                targets, playback, weather_vector
+            )
+            recommendations = self._fallback_recommendations(
                 targets=targets,
                 limit=needed,
-                exclude_track_ids=exclude_ids,
-                target_vector_override=target_vector_override,
+                exclude_ids=exclude_ids,
+                target_vector=target_vector_override,
+                weather_vector=weather_vector,
+                anchor_track_id=anchor_track_id,
             )
 
         active_island = getattr(self._spotify_client, "last_active_island", None)

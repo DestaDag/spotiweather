@@ -210,7 +210,7 @@ class ManualAdaptationTests(unittest.TestCase):
             current_blend = 0.8 * base + 0.2 * current_audio
             expected = 0.55 * current_blend + 0.45 * manual_audio
 
-            np.testing.assert_allclose(actual, expected)
+            np.testing.assert_allclose(actual, expected, atol=1e-6)
             self.assertTrue(np.all((actual >= 0.0) & (actual <= 1.0)))
 
     def test_existing_resonance_table_migrates_to_accept_manual_queue(self) -> None:

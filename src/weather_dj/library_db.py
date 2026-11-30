@@ -263,6 +263,89 @@ class LibraryCacheDB:
                 (source_key, now, len(tracks)),
             )
 
+    def append_context_tracks(self, context_uri: str, tracks: list[TrackItem]) -> int:
+        """Append newly observed context tracks while preserving earlier discoveries."""
+        if not tracks:
+            return 0
+        unique_by_id: dict[str, TrackItem] = {}
+        for track in tracks:
+            unique_by_id.setdefault(track.track_id, track)
+        unique_tracks = list(unique_by_id.values())
+        now = time.time()
+        with self._lock, self._conn:
+            existing_ids: set[str] = set()
+            for start in range(0, len(unique_tracks), 500):
+                batch = unique_tracks[start : start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                existing_rows = self._conn.execute(
+                    f"SELECT track_id FROM source_tracks WHERE source_key = ? AND track_id IN ({placeholders})",
+                    [context_uri, *(track.track_id for track in batch)],
+                ).fetchall()
+                existing_ids.update(str(row["track_id"]) for row in existing_rows)
+            new_tracks = [
+                track for track in unique_tracks if track.track_id not in existing_ids
+            ]
+            if not new_tracks:
+                return 0
+            self._conn.executemany(
+                """
+                INSERT INTO tracks (
+                    track_id, uri, name, artists_json, artist_ids_json,
+                    duration_ms, popularity, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(track_id) DO UPDATE SET
+                    uri = excluded.uri,
+                    name = excluded.name,
+                    artists_json = excluded.artists_json,
+                    artist_ids_json = excluded.artist_ids_json,
+                    duration_ms = excluded.duration_ms,
+                    popularity = excluded.popularity,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (
+                        track.track_id,
+                        track.uri,
+                        track.name,
+                        json.dumps(list(track.artists)),
+                        json.dumps(list(track.artist_ids)),
+                        track.duration_ms,
+                        track.popularity,
+                        now,
+                    )
+                    for track in new_tracks
+                ],
+            )
+            position_row = self._conn.execute(
+                "SELECT COALESCE(MAX(position), -1) AS max_position FROM source_tracks WHERE source_key = ?",
+                (context_uri,),
+            ).fetchone()
+            start_position = int(position_row["max_position"]) + 1
+            self._conn.executemany(
+                "INSERT INTO source_tracks (source_key, track_id, position) VALUES (?, ?, ?)",
+                [
+                    (context_uri, track.track_id, start_position + index)
+                    for index, track in enumerate(new_tracks)
+                ],
+            )
+            track_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM source_tracks WHERE source_key = ?",
+                    (context_uri,),
+                ).fetchone()[0]
+            )
+            self._conn.execute(
+                """
+                INSERT INTO sync_state (source_key, last_synced_at, track_count)
+                VALUES (?, ?, ?)
+                ON CONFLICT(source_key) DO UPDATE SET
+                    last_synced_at = excluded.last_synced_at,
+                    track_count = excluded.track_count
+                """,
+                (context_uri, now, track_count),
+            )
+        return len(new_tracks)
+
     def get_tracks_for_source(
         self, source_key: str
     ) -> list[tuple[TrackItem, Optional[dict[str, Any]]]]:

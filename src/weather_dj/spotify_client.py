@@ -41,6 +41,7 @@ REQUIRED_SCOPES = (
 )
 
 _PLAYLIST_URL_RE = re.compile(r"(?:playlist[/:])([A-Za-z0-9]+)")
+_CONTEXT_RESTRICTED_TTL_SECONDS = 30 * 60
 _WEATHER_VECTOR_KEYS = (
     "valence",
     "energy",
@@ -130,6 +131,7 @@ class PlaybackState:
     current_track: Optional[TrackItem]
     progress_ms: int
     context_uri: Optional[str] = None
+    context_type: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +185,7 @@ class SpotifyPlaybackClient:
         self._live_steering_ttl_seconds = live_steering_ttl_seconds
 
         self._playlist_tracks_cache: dict[str, tuple[float, list[TrackItem]]] = {}
+        self._restricted_context_until: dict[str, float] = {}
         self._library_vector_cache: dict[
             str, tuple[float, list[str], np.ndarray, Optional[SonicIslandsModel]]
         ] = {}
@@ -287,6 +290,7 @@ class SpotifyPlaybackClient:
             current_track=self._parse_track(raw.get("item")),
             progress_ms=int(raw.get("progress_ms") or 0),
             context_uri=(raw.get("context") or {}).get("uri"),
+            context_type=(raw.get("context") or {}).get("type"),
         )
 
     def get_queue(self) -> QueueState:
@@ -305,6 +309,136 @@ class SpotifyPlaybackClient:
             if (parsed := self._parse_track(entry)) is not None
         ]
         return QueueState(currently_playing=current, upcoming_tracks=tuple(upcoming))
+
+    def load_context_pool(self, context_uri: str) -> tuple[list[TrackItem], bool]:
+        if not context_uri or ":collection" in context_uri.lower():
+            return [], False
+
+        if context_uri.startswith("spotify:album:"):
+            cached = self._playlist_tracks_cache.get(context_uri)
+            if cached and time.monotonic() - cached[0] < self._playlist_cache_ttl:
+                return list(cached[1]), True
+            if (
+                self._library_db is not None
+                and self._library_db.is_source_fresh(
+                    context_uri, self._library_sync_ttl
+                )
+            ):
+                cached_tracks = self._get_harvested_context_tracks(context_uri)
+                if cached_tracks:
+                    self._playlist_tracks_cache[context_uri] = (
+                        time.monotonic(),
+                        cached_tracks,
+                    )
+                    return cached_tracks, True
+            album_id = context_uri.split(":", 2)[2].split("?", 1)[0]
+            tracks = self._fetch_album_tracks(album_id)
+            self._playlist_tracks_cache[context_uri] = (time.monotonic(), tracks)
+            if self._library_db is not None and tracks:
+                self._library_db.append_context_tracks(context_uri, tracks)
+            return tracks, True
+
+        if not context_uri.startswith("spotify:playlist:"):
+            return [], False
+
+        cached_context = self._playlist_tracks_cache.get(context_uri)
+        if (
+            cached_context
+            and time.monotonic() - cached_context[0] < self._playlist_cache_ttl
+        ):
+            return list(cached_context[1]), True
+
+        restricted_until = self._restricted_context_until.get(context_uri, 0.0)
+        if restricted_until > time.time():
+            return self._get_harvested_context_tracks(context_uri), False
+        self._restricted_context_until.pop(context_uri, None)
+
+        playlist_id = context_uri.split(":", 2)[2].split("?", 1)[0]
+        try:
+            tracks = self._load_source_tracks(playlist_id)
+        except SpotifyClientError as exc:
+            cause = exc.__cause__
+            if not isinstance(cause, SpotifyException) or cause.http_status not in (403, 404):
+                raise
+            tracks = []
+
+        if not tracks:
+            self._restrict_context_playlist(context_uri)
+            return self._get_harvested_context_tracks(context_uri), False
+
+        self._playlist_tracks_cache[context_uri] = (time.monotonic(), tracks)
+        if self._library_db is not None:
+            self._library_db.append_context_tracks(context_uri, tracks)
+        return list(tracks), True
+
+    def _restrict_context_playlist(self, context_uri: str) -> None:
+        self._restricted_context_until[context_uri] = (
+            time.time() + _CONTEXT_RESTRICTED_TTL_SECONDS
+        )
+        logger.info(
+            "Context playlist '%s' is Spotify-restricted; using live-queue harvesting + vibe mirroring",
+            context_uri,
+        )
+
+    def _get_harvested_context_tracks(self, context_uri: str) -> list[TrackItem]:
+        if self._library_db is None:
+            return []
+        return [
+            track for track, _ in self._library_db.get_tracks_for_source(context_uri)
+        ]
+
+    def _fetch_album_tracks(self, album_id: str) -> list[TrackItem]:
+        tracks: list[TrackItem] = []
+        offset = 0
+        while True:
+            try:
+                raw = self._execute_with_backoff(
+                    "album_tracks",
+                    self._sp.album_tracks,
+                    album_id,
+                    limit=50,
+                    offset=offset,
+                )
+            except SpotifyException as exc:
+                raise SpotifyClientError(
+                    f"Failed to read album '{album_id}': {exc}"
+                ) from exc
+
+            items = (raw or {}).get("items") or []
+            for item in items:
+                parsed = self._parse_track({**item, "type": item.get("type") or "track"})
+                if parsed is not None:
+                    tracks.append(parsed)
+            if not (raw or {}).get("next") or not items:
+                break
+            offset += len(items)
+
+        return tracks
+
+    def compute_context_vibe_centroid(
+        self, tracks: list[TrackItem]
+    ) -> Optional[np.ndarray]:
+        unique_tracks = list({track.track_id: track for track in tracks}.values())[:20]
+        if not unique_tracks:
+            return None
+        if not self._audio_features_restricted:
+            self._populate_audio_features(unique_tracks)
+        fetched_features: dict[str, dict[str, Any]] = {}
+        vectors: list[np.ndarray] = []
+        for track in unique_tracks:
+            features = self._audio_features_cache.get(track.track_id)
+            if features is not None and features.get("has_spotify_features") is None:
+                features = {**features, "has_spotify_features": True}
+                self._audio_features_cache[track.track_id] = features
+            if features is not None and features.get("has_spotify_features"):
+                fetched_features[track.track_id] = features
+            elif features is None and self._library_db is not None:
+                features = self._library_db.get_audio_params_for_track(track.track_id)
+            vectors.append(VectorScorer.build_audio_vector(track, features))
+        if self._library_db is not None:
+            if fetched_features:
+                self._library_db.upsert_audio_features(fetched_features)
+        return np.mean(np.stack(vectors), axis=0)
 
     def sync_source_library(self, source_playlist: str) -> int:
         key = source_playlist.strip()
@@ -440,6 +574,72 @@ class SpotifyPlaybackClient:
             anchor_track_id=anchor_track_id,
             strict_harmonic=strict_harmonic,
             scoring_mode="metadata",
+            current_weather_vector=current_weather_vector,
+        )
+
+    def get_recommendations_from_tracks(
+        self,
+        tracks: list[TrackItem],
+        targets: AudioTargets,
+        limit: int,
+        exclude_track_ids: Optional[set[str]] = None,
+        anchor_track_id: Optional[str] = None,
+        current_weather_vector: Optional[dict[str, float]] = None,
+        target_vector_override: Optional[np.ndarray] = None,
+    ) -> list[TrackItem]:
+        if limit <= 0:
+            return []
+        if target_vector_override is not None:
+            targets = self._targets_with_vector(targets, target_vector_override)
+        exclude = exclude_track_ids or set()
+        eligible = [track for track in tracks if track.track_id not in exclude]
+        if not eligible:
+            return []
+
+        if not self._audio_features_restricted:
+            self._populate_audio_features(eligible)
+        pairs = []
+        for track in eligible:
+            features = self._audio_features_cache.get(track.track_id)
+            if features is not None and features.get("has_spotify_features") is None:
+                features = {**features, "has_spotify_features": True}
+                self._audio_features_cache[track.track_id] = features
+            if features is None and self._library_db is not None:
+                features = self._library_db.get_audio_params_for_track(track.track_id)
+            pairs.append((track, features))
+
+        if any(params and params.get("has_spotify_features") for _, params in pairs):
+            scoring_mode = "features"
+        elif not self._artists_restricted:
+            self._populate_artist_genres(eligible)
+            pairs = [
+                (
+                    track,
+                    {
+                        "artist_genres": tuple(
+                            genre
+                            for artist_id in track.artist_ids
+                            for genre in self._artist_genres_cache.get(artist_id, ())
+                        )
+                    },
+                )
+                for track, _ in pairs
+            ]
+            scoring_mode = (
+                "genres"
+                if any(params["artist_genres"] for _, params in pairs)
+                else "metadata"
+            )
+        else:
+            scoring_mode = "metadata"
+
+        return self._select_harmonic_batch(
+            eligible_pairs=pairs,
+            targets=targets,
+            limit=min(limit, len(pairs)),
+            anchor_track_id=anchor_track_id,
+            strict_harmonic=True,
+            scoring_mode=scoring_mode,
             current_weather_vector=current_weather_vector,
         )
 

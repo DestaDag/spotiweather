@@ -132,6 +132,9 @@ class AppConfig:
     current_track_steering_weight: float = 0.20
     manual_queue_steering_weight: float = 0.45
     manual_queue_resonance_weight: float = 0.70
+    context_follow_enabled: bool = True
+    context_playlist_ratio: float = 0.70
+    context_vibe_steering_weight: float = 0.35
 
     @classmethod
     def from_env(cls, env_file: Optional[Path] = None) -> "AppConfig":
@@ -224,6 +227,17 @@ class AppConfig:
         )
         if not math.isfinite(manual_queue_resonance_weight):
             raise ConfigurationError("MANUAL_QUEUE_RESONANCE_WEIGHT must be finite")
+        context_playlist_ratio = _float_env("CONTEXT_PLAYLIST_RATIO", 0.70, minimum=0.0)
+        if not math.isfinite(context_playlist_ratio) or context_playlist_ratio > 1.0:
+            raise ConfigurationError("CONTEXT_PLAYLIST_RATIO must be <= 1.0")
+        context_vibe_steering_weight = _float_env(
+            "CONTEXT_VIBE_STEERING_WEIGHT", 0.35, minimum=0.0
+        )
+        if (
+            not math.isfinite(context_vibe_steering_weight)
+            or context_vibe_steering_weight > 0.80
+        ):
+            raise ConfigurationError("CONTEXT_VIBE_STEERING_WEIGHT must be <= 0.80")
         
         return cls(
             owm_api_key=_require_env("OWM_API_KEY"),
@@ -276,4 +290,7 @@ class AppConfig:
             current_track_steering_weight=current_track_steering_weight,
             manual_queue_steering_weight=manual_queue_steering_weight,
             manual_queue_resonance_weight=manual_queue_resonance_weight,
+            context_follow_enabled=_bool_env("CONTEXT_FOLLOW_ENABLED", True),
+            context_playlist_ratio=context_playlist_ratio,
+            context_vibe_steering_weight=context_vibe_steering_weight,
         )
