@@ -702,7 +702,6 @@ class LibraryCacheDB:
         for row in rows:
             t_k = float(row["skipped_at"])
             w_0 = float(row["initial_weight"])
-            # w_k(t) = w_0 * exp(-ln2 * (t - t_k) / (3600 * T_1/2))
             dt_hours = max(0.0, (now - t_k) / 3600.0)
             weight = w_0 * math.exp(-ln2 * dt_hours / half_life_hours)
 
