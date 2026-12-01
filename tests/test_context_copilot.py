@@ -5,7 +5,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from spotipy.exceptions import SpotifyException
@@ -52,6 +52,7 @@ def _config(db_path: str, **overrides: object) -> AppConfig:
         "log_level": "INFO",
         "log_format": "text",
         "context_follow_enabled": True,
+        "context_harvest_enabled": False,
         "context_playlist_ratio": 0.70,
         "context_vibe_steering_weight": 0.35,
         "current_track_steering_weight": 0.20,
@@ -102,6 +103,26 @@ def _targets() -> AudioTargets:
 
 
 class ContextCopilotTests(unittest.TestCase):
+    def test_context_harvesting_is_disabled_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "\n".join(
+                    (
+                        "OWM_API_KEY=test-key",
+                        "OWM_CITY=London",
+                        "SPOTIFY_CLIENT_ID=client",
+                        "SPOTIFY_CLIENT_SECRET=secret",
+                        "SPOTIFY_REDIRECT_URI=http://localhost/callback",
+                    )
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict("os.environ", {}, clear=True):
+                config = AppConfig.from_env(env_file)
+
+        self.assertFalse(config.context_harvest_enabled)
+
     def test_direct_context_playlist_mixes_context_and_fallback_quotas(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             config = _config(
@@ -140,9 +161,17 @@ class ContextCopilotTests(unittest.TestCase):
                 config, weather_client, WeatherAudioMapper(), spotify
             )
 
-            engine.run_cycle()
+            with self.assertLogs("weather_dj.engine", level="INFO") as first_cycle:
+                engine.run_cycle()
 
             context_call = spotify.get_recommendations_from_tracks.call_args
+            self.assertEqual(
+                sum(
+                    "Following active" in record.getMessage()
+                    for record in first_cycle.records
+                ),
+                1,
+            )
             self.assertEqual(context_call.kwargs["limit"], 2)
             fallback_call = spotify.get_playlist_recommendations.call_args
             self.assertEqual(fallback_call.kwargs["limit"], 2)
@@ -157,6 +186,14 @@ class ContextCopilotTests(unittest.TestCase):
             )
             self.assertEqual(
                 fallback_call.kwargs["target_vector_override"].shape, (6,)
+            )
+            with self.assertLogs("weather_dj.engine", level="INFO") as next_cycle:
+                engine.run_cycle()
+            self.assertFalse(
+                any(
+                    "Following active" in record.getMessage()
+                    for record in next_cycle.records
+                )
             )
 
     def test_album_context_reads_paginated_simplified_tracks_and_caches_them(self) -> None:
@@ -255,6 +292,125 @@ class ContextCopilotTests(unittest.TestCase):
         self.assertEqual(playback.context_uri, "spotify:playlist:active")
         self.assertEqual(playback.context_type, "playlist")
 
+    def test_collection_and_personalized_contexts_use_source_playlist_without_harvesting(
+        self,
+    ) -> None:
+        contexts = (
+            ("spotify:playlist:37i9dQZFmix", "playlist", False),
+            ("spotify:user:someone:collection", "playlist", False),
+            ("spotify:playlist:liked-special", "collection", True),
+        )
+        for context_uri, context_type, harvest_enabled in contexts:
+            with self.subTest(context_uri=context_uri, context_type=context_type):
+                with tempfile.TemporaryDirectory() as tmp:
+                    db = LibraryCacheDB(str(Path(tmp) / "library.sqlite3"))
+                    config = _config(
+                        str(Path(tmp) / "library.sqlite3"),
+                        context_harvest_enabled=harvest_enabled,
+                    )
+                    client = SpotifyPlaybackClient(
+                        "id",
+                        "secret",
+                        "http://localhost/callback",
+                        library_db=db,
+                    )
+                    client._sp = MagicMock()
+                    current = _track("current")
+                    client.get_playback_state = MagicMock(
+                        return_value=PlaybackState(
+                            True,
+                            "device",
+                            "Speaker",
+                            current,
+                            1_000,
+                            context_uri,
+                            context_type,
+                        )
+                    )
+                    client.get_queue = MagicMock(
+                        return_value=QueueState(None, ())
+                    )
+                    client.get_track_audio_vector = MagicMock(
+                        return_value=np.zeros(6)
+                    )
+                    fallback_tracks = [
+                        _track("liked-pick-1"),
+                        _track("liked-pick-2"),
+                    ]
+                    client.get_playlist_recommendations = MagicMock(
+                        return_value=fallback_tracks
+                    )
+                    client.enqueue_track = MagicMock()
+                    weather_client = MagicMock()
+                    weather_client.get_current_weather.return_value = _weather()
+                    engine = WeatherDJEngine(
+                        config, weather_client, WeatherAudioMapper(), client,
+                        library_db=db,
+                    )
+
+                    try:
+                        with (
+                            patch.object(
+                                db,
+                                "append_context_tracks",
+                                wraps=db.append_context_tracks,
+                            ) as append_context_tracks,
+                            patch.object(
+                                client,
+                                "load_context_pool",
+                                wraps=client.load_context_pool,
+                            ) as load_context_pool,
+                        ):
+                            engine.run_cycle()
+
+                        append_context_tracks.assert_not_called()
+                        load_context_pool.assert_not_called()
+                        client._sp.playlist_items.assert_not_called()
+                        client.get_playlist_recommendations.assert_called_once()
+                        self.assertEqual(
+                            client.get_playlist_recommendations.call_args.kwargs[
+                                "source_playlist"
+                            ],
+                            "liked",
+                        )
+                        self.assertEqual(
+                            [
+                                call.args[0].track_id
+                                for call in client.enqueue_track.call_args_list
+                            ],
+                            ["liked-pick-1", "liked-pick-2"],
+                        )
+                    finally:
+                        db.close()
+
+    def test_user_playlist_and_album_contexts_remain_followable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = _config(str(Path(tmp) / "library.sqlite3"))
+            spotify = MagicMock()
+            weather_client = MagicMock()
+            engine = WeatherDJEngine(
+                config, weather_client, WeatherAudioMapper(), spotify
+            )
+
+            for context_uri in (
+                "spotify:playlist:user-created",
+                "spotify:album:user-album",
+            ):
+                with self.subTest(context_uri=context_uri):
+                    playback = PlaybackState(
+                        True,
+                        "device",
+                        "Speaker",
+                        _track("current"),
+                        1_000,
+                        context_uri,
+                        "playlist" if ":playlist:" in context_uri else "album",
+                    )
+                    self.assertEqual(
+                        engine._active_context_uri(playback),
+                        context_uri,
+                    )
+
     def test_empty_and_404_playlist_reads_are_cached_during_cooldown(self) -> None:
         for failure in ("empty", "404"):
             with self.subTest(failure=failure):
@@ -298,6 +454,7 @@ class ContextCopilotTests(unittest.TestCase):
                 tracks_to_enqueue=2,
                 current_track_steering_weight=0.0,
                 context_vibe_steering_weight=0.8,
+                context_harvest_enabled=True,
             )
             client = SpotifyPlaybackClient(
                 "id",

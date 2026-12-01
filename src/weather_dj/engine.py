@@ -387,7 +387,12 @@ class WeatherDJEngine:
         if (
             not self._config.context_follow_enabled
             or not context_uri
+            or (playback.context_type or "").lower() == "collection"
             or ":collection" in context_uri.lower()
+            or (
+                "37i9dQZF" in context_uri
+                and not self._config.context_harvest_enabled
+            )
         ):
             return None
         source = self._config.spotify_source_playlist_id
@@ -508,8 +513,9 @@ class WeatherDJEngine:
         if self.is_paused():
             return
         self._process_playback_feedback(playback, queue_state, now_mono)
+        previous_context_uri = self._prev_context_uri
         manual_additions = detect_manual_queue_additions(
-            self._prev_context_uri,
+            previous_context_uri,
             playback.context_uri,
             self._prev_upcoming_ids,
             queue_state.upcoming_tracks,
@@ -558,14 +564,15 @@ class WeatherDJEngine:
                         for track in [*context_pool, *visible_context_tracks]
                     }.values()
                 )
-            logger.info(
-                "Following active %s '%s' (%d tracks).",
-                "direct playlist/album"
-                if context_is_direct
-                else "live-harvested personalized mix",
-                context_uri,
-                len(context_pool),
-            )
+            if playback.context_uri != previous_context_uri:
+                logger.info(
+                    "Following active %s '%s' (%d tracks).",
+                    "direct playlist/album"
+                    if context_is_direct
+                    else "live-harvested personalized mix",
+                    context_uri,
+                    len(context_pool),
+                )
         if self._config.queue_mode == "managed":
             upcoming_count = sum(
                 1 for track in queue_state.upcoming_tracks

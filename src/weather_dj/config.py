@@ -148,6 +148,7 @@ class AppConfig:
     manual_queue_steering_weight: float = 0.45
     manual_queue_resonance_weight: float = 0.70
     context_follow_enabled: bool = True
+    context_harvest_enabled: bool = False
     context_playlist_ratio: float = 0.70
     context_vibe_steering_weight: float = 0.35
     spotify_refresh_token: Optional[str] = None
@@ -319,6 +320,7 @@ class AppConfig:
             manual_queue_steering_weight=manual_queue_steering_weight,
             manual_queue_resonance_weight=manual_queue_resonance_weight,
             context_follow_enabled=_bool_env("CONTEXT_FOLLOW_ENABLED", True),
+            context_harvest_enabled=_bool_env("CONTEXT_HARVEST_ENABLED", False),
             context_playlist_ratio=context_playlist_ratio,
             context_vibe_steering_weight=context_vibe_steering_weight,
         )
