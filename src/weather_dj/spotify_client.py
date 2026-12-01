@@ -211,9 +211,25 @@ class SpotifyPlaybackClient:
         self._auth_manager = auth_manager
         cached_token = auth_manager.cache_handler.get_cached_token()
         if refresh_token and (
-            cached_token is None or not cached_token.get("refresh_token")
+            cached_token is None or not cached_token.get("access_token")
         ):
-            auth_manager.refresh_access_token(refresh_token)
+            try:
+                auth_manager.refresh_access_token(refresh_token)
+            except Exception as exc:
+                raise SpotifyClientError(
+                    "Failed to refresh Spotify access token using SPOTIFY_REFRESH_TOKEN."
+                ) from exc
+        elif not open_browser and not refresh_token:
+            try:
+                valid_cached_token = auth_manager.validate_token(cached_token)
+            except Exception as exc:
+                raise SpotifyClientError(
+                    "SPOTIFY_REFRESH_TOKEN is required when SPOTIFY_OPEN_BROWSER=false"
+                ) from exc
+            if not valid_cached_token or not valid_cached_token.get("access_token"):
+                raise SpotifyClientError(
+                    "SPOTIFY_REFRESH_TOKEN is required when SPOTIFY_OPEN_BROWSER=false"
+                )
         self._sp = spotipy.Spotify(
             auth_manager=auth_manager,
             retries=0,

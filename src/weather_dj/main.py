@@ -183,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
         skip_decay_half_life_hours=config.skip_decay_half_life_hours,
         live_steering_strength=config.live_steering_strength,
         live_steering_ttl_seconds=config.live_steering_ttl_seconds,
+        open_browser=config.spotify_open_browser,
+        refresh_token=config.spotify_refresh_token,
     )
     engine = WeatherDJEngine(
         config=config,
