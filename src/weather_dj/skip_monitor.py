@@ -4,7 +4,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
 
@@ -102,12 +102,14 @@ class PlaybackSkipMonitor:
         config: AppConfig,
         vector_scorer_cls: type[VectorScorer],
         live_steering_state: Optional[LiveSteeringState] = None,
+        is_paused: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._sp = spotify_client
         self._db = library_db
         self._config = config
         self._scorer = vector_scorer_cls()
         self._live_steering_state = live_steering_state
+        self._is_paused_callback = is_paused or (lambda: False)
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -147,7 +149,13 @@ class PlaybackSkipMonitor:
 
             self._stop_event.wait(self._config.skip_poll_interval_seconds)
 
+    def is_paused(self) -> bool:
+        return self._is_paused_callback()
+
     def _poll(self) -> None:
+        if self.is_paused():
+            return
+
         state = self._sp.get_playback_state()
         if not state:
             return

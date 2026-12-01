@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import hmac
+import html
 import json
 import logging
 import signal
@@ -9,6 +11,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import numpy as np
 
@@ -24,19 +27,181 @@ from weather_dj.weather_client import WeatherClient
 logger = logging.getLogger(__name__)
 
 
-def _start_http_server(port: int) -> tuple[ThreadingHTTPServer, threading.Thread]:
-    class HealthRequestHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            if self.path not in {"/", "/health"}:
-                self.send_error(404)
-                return
+def _start_http_server(
+    port: int,
+    engine: WeatherDJEngine | None = None,
+    control_token: str | None = None,
+) -> tuple[ThreadingHTTPServer, threading.Thread]:
+    configured_token = control_token.strip() if control_token else None
 
-            body = json.dumps({"status": "ok", "service": "spotiweather"}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+    class HealthRequestHandler(BaseHTTPRequestHandler):
+        def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_html(self, status_code: int, body: str) -> None:
+            encoded = body.encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def _request_tokens(self, parsed: Any, include_body: bool) -> list[str]:
+            candidates: list[str] = []
+            authorization = self.headers.get("Authorization", "")
+            scheme, separator, credentials = authorization.partition(" ")
+            if separator and scheme.lower() == "bearer" and credentials.strip():
+                candidates.append(credentials.strip())
+
+            candidates.extend(parse_qs(parsed.query).get("token", []))
+            if include_body:
+                content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip()
+                content_length = self.headers.get("Content-Length", "0")
+                try:
+                    body_length = int(content_length)
+                except ValueError:
+                    body_length = 0
+                if (
+                    content_type == "application/x-www-form-urlencoded"
+                    and 0 < body_length <= 8192
+                ):
+                    try:
+                        body = self.rfile.read(body_length).decode("utf-8")
+                    except UnicodeDecodeError:
+                        body = ""
+                    candidates.extend(parse_qs(body).get("token", []))
+            return candidates
+
+        def _authorize(self, parsed: Any, include_body: bool = False) -> bool:
+            if not configured_token:
+                self._send_json(
+                    403,
+                    {
+                        "error": (
+                            "Control endpoints are disabled because CONTROL_TOKEN "
+                            "is not configured."
+                        )
+                    },
+                )
+                return False
+
+            expected = configured_token.encode("utf-8")
+            valid = any(
+                hmac.compare_digest(candidate.encode("utf-8"), expected)
+                for candidate in self._request_tokens(parsed, include_body)
+            )
+            if not valid:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", "Bearer")
+                body = json.dumps({"error": "Missing or invalid control token."}).encode(
+                    "utf-8"
+                )
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return False
+            return True
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path in {"/", "/health"}:
+                self._send_json(200, {"status": "ok", "service": "spotiweather"})
+                return
+
+            if parsed.path not in {"/control", "/status", "/pause", "/resume"}:
+                self.send_error(404)
+                return
+
+            if not self._authorize(parsed):
+                return
+            if parsed.path == "/status":
+                if engine is None:
+                    self._send_json(503, {"error": "Control engine is unavailable."})
+                else:
+                    self._send_json(200, engine.get_status_snapshot())
+                return
+            if parsed.path == "/control":
+                if engine is None:
+                    self._send_json(503, {"error": "Control engine is unavailable."})
+                    return
+                snapshot = engine.get_status_snapshot()
+                paused = bool(snapshot.get("paused"))
+                status = "PAUSED" if paused else "ACTIVE"
+                weather = snapshot.get("latest_weather") or {}
+                weather_description = "No weather data yet."
+                if weather:
+                    weather_description = (
+                        f"{weather.get('location', 'Unknown location')}: "
+                        f"{weather.get('condition', 'Unknown conditions')}, "
+                        f"{weather.get('temperature_c', 'N/A')}°C"
+                    )
+                profile = snapshot.get("latest_profile") or "Not available"
+                token_value = html.escape(configured_token or "", quote=True)
+                page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spotiweather Control</title>
+<style>
+body {{ margin: 0; padding: 2rem 1rem; background: #10131a; color: #f4f6fb;
+  font: 1.1rem system-ui, sans-serif; }}
+main {{ max-width: 32rem; margin: auto; }}
+h1 {{ font-size: 1.8rem; }}
+.state {{ color: {'#ffcc66' if paused else '#7de2a8'}; font-weight: 800; }}
+.details {{ color: #c4cada; line-height: 1.6; }}
+form {{ margin: 1rem 0; }}
+button {{ width: 100%; min-height: 4.5rem; border: 0; border-radius: .75rem;
+  background: #4b7bec; color: white; font-size: 1.3rem; font-weight: 700; }}
+form:last-of-type button {{ background: #20a36a; }}
+</style>
+</head>
+<body><main>
+<h1>Spotiweather</h1>
+<p class="state">{status}</p>
+<p class="details">Latest weather: {html.escape(str(weather_description))}<br>
+Latest profile: {html.escape(str(profile))}</p>
+<form method="POST" action="/pause">
+<input type="hidden" name="token" value="{token_value}">
+<button type="submit">Pause</button></form>
+<form method="POST" action="/resume">
+<input type="hidden" name="token" value="{token_value}">
+<button type="submit">Resume</button></form>
+</main></body></html>"""
+                self._send_html(200, page)
+                return
+            self.send_error(405)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path not in {"/control", "/status", "/pause", "/resume"}:
+                self.send_error(404)
+                return
+            if not self._authorize(parsed, include_body=True):
+                return
+            if parsed.path not in {"/pause", "/resume"}:
+                self.send_error(405)
+                return
+            if engine is None:
+                self._send_json(503, {"error": "Control engine is unavailable."})
+                return
+
+            paused = parsed.path == "/pause"
+            engine.set_paused(paused)
+            if "application/json" not in self.headers.get("Accept", "").lower():
+                location = f"/control?{urlencode({'token': configured_token or ''})}"
+                self.send_response(303)
+                self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json(200, engine.get_status_snapshot())
 
         def log_message(self, _format: str, *_args: Any) -> None:
             return
@@ -206,7 +371,11 @@ def main(argv: list[str] | None = None) -> int:
     http_port = args.http_port if args.http_port is not None else config.http_port
     try:
         if http_port is not None:
-            http_server, http_thread = _start_http_server(http_port)
+            http_server, http_thread = _start_http_server(
+                http_port,
+                engine=engine,
+                control_token=config.control_token,
+            )
             logger.info("Health server listening on port %d.", http_server.server_address[1])
 
         if args.sync_library:

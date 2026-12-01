@@ -153,6 +153,7 @@ class AppConfig:
     spotify_refresh_token: Optional[str] = None
     spotify_open_browser: bool = True
     http_port: Optional[int] = None
+    control_token: Optional[str] = None
 
     @classmethod
     def from_env(cls, env_file: Optional[Path] = None) -> "AppConfig":
@@ -193,6 +194,7 @@ class AppConfig:
 
         source_playlist = os.getenv("SPOTIFY_SOURCE_PLAYLIST_ID", "").strip() or None
         refresh_token = os.getenv("SPOTIFY_REFRESH_TOKEN", "").strip() or None
+        control_token = os.getenv("CONTROL_TOKEN", "").strip() or None
         http_port = _optional_int("PORT", minimum=0, maximum=65535)
 
         resonance_completion_threshold = _float_env(
@@ -276,6 +278,7 @@ class AppConfig:
                 "SPOTIFY_OPEN_BROWSER", default="PORT" not in os.environ
             ),
             http_port=http_port,
+            control_token=control_token,
             #spotify_source_playlist_id=os.getenv("SPOTIFY_SOURCE_PLAYLIST_ID"),
             spotify_source_playlist_id=source_playlist,
             fallback_seed_genres=genres[:5],

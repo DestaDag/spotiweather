@@ -5,7 +5,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -94,9 +94,19 @@ class WeatherDJEngine:
         self._mapper = mapper
         self._spotify_client = spotify_client
         self._library_db = library_db
+        self._pause_lock = threading.Lock()
+        self._paused = False
+        self._status_lock = threading.Lock()
+        self._latest_weather: Optional[dict[str, Any]] = None
+        self._latest_profile: Optional[str] = None
         self._live_steering = LiveSteeringState()
         self._resonance_monitor = PlaybackSkipMonitor(
-            spotify_client, library_db, config, VectorScorer, self._live_steering
+            spotify_client,
+            library_db,
+            config,
+            VectorScorer,
+            self._live_steering,
+            is_paused=self.is_paused,
         )
         if hasattr(self._spotify_client, "set_live_steering_state"):
             self._spotify_client.set_live_steering_state(self._live_steering)
@@ -129,6 +139,31 @@ class WeatherDJEngine:
     def stop(self) -> None:
         logger.info("Shutdown signal received; stopping WeatherDJEngine.")
         self._stop_event.set()
+
+    def set_paused(self, paused: bool) -> None:
+        with self._pause_lock:
+            changed = self._paused != paused
+            self._paused = paused
+        if changed:
+            logger.info("WeatherDJEngine %s.", "paused" if paused else "resumed")
+
+    def is_paused(self) -> bool:
+        with self._pause_lock:
+            return self._paused
+
+    def get_status_snapshot(self) -> dict[str, Any]:
+        with self._status_lock:
+            latest_weather = (
+                dict(self._latest_weather) if self._latest_weather is not None else None
+            )
+            latest_profile = self._latest_profile
+        paused = self.is_paused()
+        return {
+            "status": "PAUSED" if paused else "ACTIVE",
+            "paused": paused,
+            "latest_weather": latest_weather,
+            "latest_profile": latest_profile,
+        }
 
     def _process_playback_feedback(
         self,
@@ -286,7 +321,7 @@ class WeatherDJEngine:
         tracks: list[TrackItem],
         weather_vector: dict[str, float],
     ) -> None:
-        if not tracks:
+        if not tracks or self.is_paused():
             return
         weather_array = np.array(
             [weather_vector.get(key, 0.5) for key in _WEATHER_VECTOR_KEYS],
@@ -294,6 +329,8 @@ class WeatherDJEngine:
         )
         audio_vectors: list[np.ndarray] = []
         for track in tracks:
+            if self.is_paused():
+                return
             logger.info(
                 "Detected manual queue addition: '%s' — adapting mood & anchor.",
                 track.display_name,
@@ -321,7 +358,7 @@ class WeatherDJEngine:
         context_vibe: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         target = VectorScorer.build_target_vector(targets)
-        if playback.current_track is not None:
+        if playback.current_track is not None and not self.is_paused():
             current_audio = self._spotify_client.get_track_audio_vector(playback.current_track)
             weight = self._config.current_track_steering_weight
             target = (1.0 - weight) * target + weight * current_audio
@@ -400,7 +437,7 @@ class WeatherDJEngine:
         weather_vector: dict[str, float],
         anchor_track_id: Optional[str],
     ) -> list[TrackItem]:
-        if limit <= 0:
+        if limit <= 0 or self.is_paused():
             return []
         source_playlist = self._config.spotify_source_playlist_id
         if source_playlist:
@@ -443,8 +480,13 @@ class WeatherDJEngine:
         logger.info("WeatherDJEngine exited cleanly.")
 
     def run_cycle(self) -> None:
+        if self.is_paused():
+            return
+
         now_mono = time.monotonic()
         playback = self._spotify_client.get_playback_state()
+        if self.is_paused():
+            return
         if playback is None or playback.device_id is None:
             self._process_playback_feedback(playback, None, now_mono)
             self._log_idle_once(
@@ -463,6 +505,8 @@ class WeatherDJEngine:
             return
 
         queue_state = self._spotify_client.get_queue()
+        if self.is_paused():
+            return
         self._process_playback_feedback(playback, queue_state, now_mono)
         manual_additions = detect_manual_queue_additions(
             self._prev_context_uri,
@@ -495,11 +539,15 @@ class WeatherDJEngine:
             for track_id, vector in self._user_queued_vectors.items()
             if track_id in active_user_ids
         }
+        if self.is_paused():
+            return
         visible_context_tracks = self._harvest_active_context(playback, queue_state)
         context_uri = self._active_context_uri(playback)
         context_pool: list[TrackItem] = []
         context_is_direct = False
         if context_uri is not None:
+            if self.is_paused():
+                return
             context_pool, context_is_direct = self._spotify_client.load_context_pool(
                 context_uri
             )
@@ -541,7 +589,11 @@ class WeatherDJEngine:
             )
             return
 
+        if self.is_paused():
+            return
         weather = self._weather_client.get_current_weather()
+        if self.is_paused():
+            return
         gloom_streak_hours = 0.0
         if self._library_db is not None:
             self._library_db.record_weather_observation(weather, is_gloomy_weather(weather))
@@ -559,7 +611,19 @@ class WeatherDJEngine:
         )
         weather_vector = build_weather_vector(weather, targets)
         self._last_weather_vector = weather_vector
+        with self._status_lock:
+            self._latest_weather = {
+                "location": weather.location_name,
+                "condition": weather.condition_main,
+                "description": weather.condition_description,
+                "temperature_c": weather.temperature_c,
+                "cloud_cover_pct": weather.cloud_cover_pct,
+                "precipitation_mm_h": weather.precipitation_mm_h,
+            }
+            self._latest_profile = targets.mood_profile
         self._record_manual_queue_additions(manual_additions, weather_vector)
+        if self.is_paused():
+            return
 
         if upcoming_count >= self._config.min_queue_threshold:
             self._log_idle_once(
@@ -638,12 +702,16 @@ class WeatherDJEngine:
 
         context_vibe: Optional[np.ndarray] = None
         if context_uri is not None:
+            if self.is_paused():
+                return
             context_vibe = self._spotify_client.compute_context_vibe_centroid(
                 visible_context_tracks or context_pool
             )
         target_vector_override = self._build_adapted_target_vector(
             targets, playback, weather_vector, context_vibe
         )
+        if self.is_paused():
+            return
 
         if context_uri is not None:
             context_limit = int(
@@ -665,6 +733,8 @@ class WeatherDJEngine:
                 if context_limit and context_pool
                 else []
             )
+            if self.is_paused():
+                return
             fallback_exclude_ids = exclude_ids | {
                 track.track_id for track in recommendations
             }
@@ -678,7 +748,11 @@ class WeatherDJEngine:
                     anchor_track_id,
                 )
             )
+            if self.is_paused():
+                return
             if len(recommendations) < needed and context_pool:
+                if self.is_paused():
+                    return
                 context_exclude_ids = exclude_ids | {
                     track.track_id for track in recommendations
                 }
@@ -697,6 +771,8 @@ class WeatherDJEngine:
             target_vector_override = self._build_adapted_target_vector(
                 targets, playback, weather_vector
             )
+            if self.is_paused():
+                return
             recommendations = self._fallback_recommendations(
                 targets=targets,
                 limit=needed,
@@ -721,7 +797,7 @@ class WeatherDJEngine:
             return
 
         for track in recommendations:
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or self.is_paused():
                 break
             self._spotify_client.enqueue_track(track, device_id=playback.device_id)
             self._recently_queued_ids.append(track.track_id)
